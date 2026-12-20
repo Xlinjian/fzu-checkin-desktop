@@ -1,0 +1,29 @@
+# 本机配置与隐私数据
+config.yaml
+.fzu-desktop-settings.json
+backups/
+data/
+logs/
+
+# 上游签到项目首次启动时按需下载到 fzu-auto-checkin-main/，不进入版本库
+fzu-auto-checkin-main/
+.engine-bootstrap-*/
+__pycache__/
+*.pyc
+
+# 桌面端本地更新状态
+desktop/update-state.json
+desktop/update-manifest.json
+
+# 构建与发布产物
+target/
+*.zip
+*.exe
+!福大晚点名.exe
+!fzu-checkin.exe
+
+# 编辑器与系统文件
+.venv/
+venv/
+.DS_Store
+Thumbs.db
