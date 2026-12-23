@@ -1,7 +1,6 @@
 # 福大晚点名 · Windows 桌面端
 
-福大晚点名桌面端是运行在 Windows 上的图形化管理程序，用于配置签到信息、手动签到、自动调度、查看日志，以及通过托盘、Windows 计划任务或者 MuMu 模拟器在后台完成签到。当前版本为 **v2.6.6**：桌面界面使用 **Tauri 2 + WebView2**，签到与调度核心是 Rust 命令行程序 `bin/fzu-checkin.exe`。
-
+福大晚点名桌面端是运行在 Windows 上的图形化管理程序，用于配置签到信息、手动签到、自动调度、查看日志，以及通过托盘、Windows 计划任务或者 MuMu 模拟器在后台完成签到。
 ## 获取与运行
 
 本仓库根目录随附与当前源码一致的 Windows 可执行文件：`福大晚点名.exe`（桌面端）、`WebView2Loader.dll`（主程序必需，需与 EXE 同目录）、`启动桌面程序.cmd`，以及 `bin/fzu-checkin.exe`（命令行与计划任务入口）。
@@ -80,25 +79,6 @@ cp -f target/release/fzu-checkin.exe ../bin/fzu-checkin.exe
 
 构建缓存默认放在 `target/`，程序运行不依赖它。发布版可用 `--remap-path-prefix` 把本机用户名路径重映射为中性路径。
 
-### 桌面界面（Tauri 2）
-
-在 `ui/src-tauri/` 目录执行：
-
-```bash
-cd ui/src-tauri
-cargo build --release --offline
-```
-
-- 本机 GNU 工具链没有 `windres`，`ui/src-tauri/Cargo.toml` 通过 `[patch.crates-io]` 使用 `ui/vendor/tauri-build` 跳过默认的资源编译步骤。标准 MSVC 环境可移除该 patch 与 `vendor/`，改用 Tauri 官方构建方式。
-- 构建产物为 `target/release/fzu-checkin-next.exe`；**必须**用 `rcedit` 等工具写入 `ui/src-tauri/app.manifest` 并嵌入 `ui/src-tauri/icons/icon.ico`，否则 Windows 公共控件/DPI 配置缺失会导致程序无法启动。命令示例：
-
-```bash
-rcedit-x64.exe fzu-checkin-next.exe --application-manifest ui/src-tauri/app.manifest --set-icon ui/src-tauri/icons/icon.ico
-```
-
-- 把处理后的 EXE 复制为项目根目录的 `福大晚点名.exe`，并把构建产物目录中的 `WebView2Loader.dll` 复制到根目录。
-- 界面资源（`ui/web/`）与内嵌图标（`ui/src-tauri/icons/icon.png`、`tray.png`）在编译期嵌入 EXE，运行时不需要单独携带 `ui/` 目录。
-- 发布构建建议使用 `--remap-path-prefix`（cargo、rustup、构建目录三个前缀）去除本机用户名与构建路径。
 
 ## 启动与托盘驻留
 
