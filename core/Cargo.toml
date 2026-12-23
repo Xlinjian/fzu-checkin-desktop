@@ -1,0 +1,63 @@
+[package]
+name = "fzu-checkin"
+version = "2.6.6"
+edition = "2021"
+description = "Rust rewrite of 福大晚点名 (FZU attendance check-in engine + desktop core)"
+license = "MIT"
+
+[lib]
+name = "fzu_checkin"
+path = "src/lib.rs"
+
+[[bin]]
+name = "fzu-checkin"
+path = "src/main.rs"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+serde_yaml = "0.9"
+chrono = { version = "0.4", features = ["clock", "serde"] }
+rand = "0.8"
+aes = "0.8"
+cbc = { version = "0.1", features = ["alloc"] }
+ecb = { version = "0.1", features = ["alloc"] }
+base64 = "0.22"
+md-5 = "0.10"
+sha1 = "0.10"
+sha2 = "0.10"
+hex = "0.4"
+regex = "1"
+html-escape = "0.2"
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "cookies", "default-tls"] }
+encoding_rs = "0.8"
+url = "2"
+roxmltree = "0.20"
+zip = { version = "2", default-features = false, features = ["deflate"] }
+tempfile = "3"
+
+[target.'cfg(windows)'.dependencies]
+winreg = "0.52"
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_System_Threading",
+    "Win32_Graphics_Gdi",
+    "Win32_Graphics_Dwm",
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_UI_Controls",
+    "Win32_UI_Controls_Dialogs",
+    "Win32_UI_HiDpi",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell",
+    "Win32_UI_Shell_Common",
+    "Win32_UI_HiDpi",
+    "Win32_System_LibraryLoader",
+    "Win32_System_DataExchange",
+    "Win32_System_Memory",
+] }
+
+[profile.release]
+opt-level = "s"
+lto = true
+strip = true

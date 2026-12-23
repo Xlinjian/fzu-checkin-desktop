@@ -221,7 +221,12 @@ def _skip_message(decision: Decision, now: datetime.datetime, sched: dict) -> st
 # ============ 主流程 ============
 
 def _fallback(cfg):
-    return (cfg.get("fmaa") or {}).get("mode") == "fallback"
+    return (cfg.get("fmaa") or {}).get("mode") in ("fallback", "fallback_skip_sms")
+
+
+def _skip_sms(cfg):
+    """失败时兜底且跳过验证：需要短信验证时不弹窗、不等待，直接改用 FMAA。"""
+    return (cfg.get("fmaa") or {}).get("mode") == "fallback_skip_sms"
 
 
 def _is_sms_required(exc):
@@ -298,6 +303,9 @@ def _execute_checkin(cfg: dict, token: str, login_attempts: int) -> tuple[str, b
                 token = _sso_login_with_config(cfg)
             except (RuntimeError, requests.RequestException) as login_exc:
                 if _is_sms_required(login_exc):
+                    if _skip_sms(cfg):
+                        print("[FMAA] 刷新 Token 需要短信验证，失败时兜底且跳过验证模式：直接改用 FMAA 兜底。")
+                        return "auth_failed", False
                     detail = _redacted_login_error(login_exc, cfg)
                     print(f"学校要求短信二次验证：{detail}")
                     print("请在桌面端「自动获取 Token」弹窗中完成短信验证后重试。")
@@ -433,6 +441,9 @@ def main():
         except Exception as exc:
             detail = _redacted_login_error(exc, cfg)
             if _is_sms_required(exc):
+                if _skip_sms(cfg):
+                    print("[FMAA] 登录需要短信验证，失败时兜底且跳过验证模式：直接改用 FMAA 兜底。")
+                    return _run_fmaa(cfg)
                 print(f"需要短信二次验证：{detail}")
                 print("请在桌面端「自动获取 Token」弹窗中完成短信验证。")
                 raise SystemExit(1) from None

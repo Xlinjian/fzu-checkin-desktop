@@ -313,7 +313,7 @@ def load_config(path: str = CONFIG_PATH) -> dict:
         user = {}
         cfg["user"] = user
     fmaa = cfg.get("fmaa", {})
-    if not isinstance(fmaa, dict) or fmaa.get("mode", "disabled") not in ("disabled", "fallback", "takeover"):
+    if not isinstance(fmaa, dict) or fmaa.get("mode", "disabled") not in ("disabled", "fallback", "fallback_skip_sms", "takeover"):
         sys.exit("FMAA 模式配置错误，请在桌面端重新选择。")
     if fmaa.get("login", "quick") not in ("quick", "password"):
         sys.exit("FMAA 登录方式配置错误。")

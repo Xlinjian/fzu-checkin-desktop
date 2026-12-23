@@ -5,18 +5,16 @@ backups/
 data/
 logs/
 
-# 上游签到项目首次启动时按需下载到 fzu-auto-checkin-main/，不进入版本库
+# 嵌套的上游签到项目按需下载，不进入仓库；忽略临时下载目录
 fzu-auto-checkin-main/
 .engine-bootstrap-*/
 __pycache__/
 *.pyc
 
-# 桌面端本地更新状态
-desktop/update-state.json
-desktop/update-manifest.json
-
 # 构建与发布产物
 target/
+ui/src-tauri/target/
+ui/src-tauri/gen/
 *.zip
 *.exe
 !福大晚点名.exe

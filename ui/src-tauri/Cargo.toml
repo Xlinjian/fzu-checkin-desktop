@@ -1,0 +1,25 @@
+[package]
+name = "fzu-checkin-next"
+version = "2.6.6"
+description = "福大晚点名 · 路线 B 新界面原型（Tauri 2 + WebView2）"
+authors = ["FZU Checkin Prototype"]
+edition = "2021"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = ["tray-icon"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serde_yaml = "0.9"
+regex = "1"
+chrono = { version = "0.4", features = ["clock"] }
+
+[profile.release]
+opt-level = "s"
+lto = true
+strip = true
+
+[patch.crates-io]
+tauri-build = { path = "../vendor/tauri-build" }

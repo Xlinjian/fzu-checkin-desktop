@@ -9,8 +9,10 @@
 # FMAA 使用 MuMu 中的智汇福大定位，沿用下方的签到时间和假期设置。
 fmaa:
   # disabled：只使用程序 / Windows 计划任务，需要验证码时都会启动程序弹窗；
-  # fallback：先程序 / 计划任务；程序需要验证码时先弹窗，2 分钟未验证关闭界面改用 FMAA，
-  #           计划任务需要验证码时不弹窗，直接改用 FMAA；
+  # fallback：先程序 / 计划任务；程序或计划任务需要验证码时先弹窗，等待 2 分钟；
+  #           验证成功则保存 Token 并自动继续签到，超时或取消关闭界面改用 FMAA 兜底；
+  # fallback_skip_sms：先程序 / 计划任务；常规签到失败就改用 FMAA 兜底；
+  #           获取或刷新 Token 需要短信验证时跳过验证窗口，直接改用 FMAA 兜底；
   # takeover：完全由 FMAA 接管，不再先执行程序签到。
   mode: disabled
   login: quick      # quick 优先一键登录，password 使用 user 中的学号和密码
