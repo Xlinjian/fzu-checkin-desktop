@@ -1012,9 +1012,41 @@ fn stop_checkin() -> Value {
     json!({"ok": true})
 }
 
+fn checkin_output_indicates_success(lines: &[LogLine]) -> bool {
+    lines.iter().any(|line| {
+        let text = &line.text;
+        text.contains("签到成功")
+            || text.contains("已签到 / 无需操作")
+            || text.contains("已签到/无需操作")
+    })
+}
+
+/// 桌面端「立即签到 / 按计划运行」成功后，把今日成功记录写回本机偏好。
+/// 这样当天后续的 Windows 计划任务与 `--silent` 调度会看到「今日已成功」而直接跳过，
+/// 不会在第一次签到成功之后又于下一个计划时刻重复签到。预演签到不记录。
+fn record_gui_checkin_success(mode: &str, exit_code: Option<i32>, lines: &[LogLine]) {
+    if mode == "preview" || exit_code != Some(0) || !checkin_output_indicates_success(lines) {
+        return;
+    }
+    let root = find_project_root();
+    let path = root.join(".fzu-desktop-settings.json");
+    let Ok(raw) = fs::read_to_string(&path) else { return; };
+    let Ok(mut value) = serde_json::from_str::<Value>(&raw) else { return; };
+    let now = chrono::Local::now();
+    value["last_checkin"] = json!({
+        "date": now.format("%Y-%m-%d").to_string(),
+        "time": now.format("%H:%M").to_string(),
+        "status": "success",
+    });
+    if let Ok(text) = serde_json::to_string_pretty(&value) {
+        let _ = fs::write(&path, format!("{text}\n"));
+    }
+}
+
 #[tauri::command(async)]
 fn get_run_state(since_rev: Option<u64>) -> Value {
     let mut finished: Vec<JoinHandle<()>> = Vec::new();
+    let mut finished_run: Option<(String, Option<i32>)> = None;
     {
         let mut mgr = run_manager().lock().unwrap();
         if mgr.running {
@@ -1036,11 +1068,17 @@ fn get_run_state(since_rev: Option<u64>) -> Value {
                 });
                 mgr.rev = mgr.rev.wrapping_add(1);
                 finished = std::mem::take(&mut mgr.readers);
+                finished_run = Some((mgr.mode.clone(), mgr.last_exit));
             }
         }
     }
     if !finished.is_empty() {
         for h in finished { let _ = h.join(); }
+    }
+    if let Some((mode, code)) = finished_run.as_ref() {
+        // 读取线程可能稍后才把最后几行（含「签到成功」）放入日志，必须 join 之后再判定。
+        let lines = run_manager().lock().unwrap().lines.clone();
+        record_gui_checkin_success(mode, *code, &lines);
     }
     let mgr = run_manager().lock().unwrap();
     let mut payload = json!({

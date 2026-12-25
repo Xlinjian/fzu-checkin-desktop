@@ -73,6 +73,17 @@ pub fn write_last_checkin(root: &Path, status: &str) {
     let _ = save_settings(root, &settings);
 }
 
+/// 当天是否已经签到成功；返回成功记录的时间（HH:MM）。
+/// 用于「签到成功后，当天后续计划时刻不再重复签到」的每日一次保护。
+pub fn succeeded_today(settings: &Settings, today: &str) -> Option<String> {
+    let record = settings.last_checkin.as_ref()?;
+    if record.date == today && record.status == "success" {
+        Some(record.time.clone())
+    } else {
+        None
+    }
+}
+
 pub fn sms_login_request_path(root: &Path) -> PathBuf {
     root.join("data").join("sms-login-request.json")
 }
@@ -292,6 +303,16 @@ pub fn run_checkin_once(root: &Path, force: bool) -> i32 {
         "\n=== 系统计划任务检查 {} ===\n",
         Local::now().format("%Y-%m-%d %H:%M:%S")
     ));
+    // 每日一次保护：当天已经签到成功后，后面的计划时刻（例如 21:50）直接跳过，
+    // 不再启动签到引擎、不登录查询、不推送，也不会出现任何签到窗口。
+    // 仅当今天还没有成功记录（首次失败、昨夜成功已过期等）时才继续执行，保证首次失败仍可重试。
+    let today = Local::now().format("%Y-%m-%d").to_string();
+    if let Some(time) = succeeded_today(&load_settings(&root), &today) {
+        log(&format!(
+            "[跳过] 今日已于 {time} 签到成功，后续计划时刻不再重复签到。\n"
+        ));
+        return 0;
+    }
     if let Err(e) = verify_local_overrides(&root, Some(&engine_root(&root))) {
         log(&format!("本地覆盖层检查失败：{e}\n"));
         return 1;
@@ -524,7 +545,11 @@ pub fn watch_loop(root: &Path) -> i32 {
                 );
                 let code = run_checkin_once(root, true);
                 if code == 0 || code == 2 {
-                    mark_auto_done(root, &mut settings, &run.key);
+                    // run_checkin_once 成功后已把今日 last_checkin 写入磁盘；
+                    // 这里必须重新读取，不能用循环开头加载的旧内存副本覆盖刚写入的成功记录。
+                    let mut latest = load_settings(root);
+                    mark_auto_done(root, &mut latest, &run.key);
+                    settings = latest;
                     auto_done.insert(run.key.clone());
                 }
             }
@@ -587,6 +612,37 @@ mod tests {
         assert_eq!(checkin_result_status("已签到 / 无需操作（不推送）"), Some("success"));
         assert_eq!(checkin_result_status("自动签到失败：token 无效或已过期"), Some("failed"));
         assert_eq!(checkin_result_status("等待结束后重新决策为 skip"), None);
+    }
+
+    #[test]
+    fn skips_later_slots_only_after_today_success() {
+        let mut settings = Settings::default();
+        settings.last_checkin = Some(CheckinRecord {
+            date: "2026-12-23".into(),
+            time: "21:35".into(),
+            status: "success".into(),
+        });
+        assert_eq!(
+            succeeded_today(&settings, "2026-12-23"),
+            Some("21:35".to_string())
+        );
+        // 昨天/前天的成功不影响今天，今天仍需签到。
+        assert_eq!(succeeded_today(&settings, "2026-12-24"), None);
+        // 今天失败或假期免签不视为已签到成功，后续计划时刻仍会重试。
+        settings.last_checkin = Some(CheckinRecord {
+            date: "2026-12-23".into(),
+            time: "21:35".into(),
+            status: "failed".into(),
+        });
+        assert_eq!(succeeded_today(&settings, "2026-12-23"), None);
+        settings.last_checkin = Some(CheckinRecord {
+            date: "2026-12-23".into(),
+            time: "21:35".into(),
+            status: "vacation".into(),
+        });
+        assert_eq!(succeeded_today(&settings, "2026-12-23"), None);
+        settings.last_checkin = None;
+        assert_eq!(succeeded_today(&settings, "2026-12-23"), None);
     }
 
     #[test]

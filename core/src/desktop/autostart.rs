@@ -8,6 +8,8 @@ pub fn startup_command() -> String {
     let exe = std::env::current_exe()
         .map(|p| p.to_string_lossy().to_string())
         .unwrap_or_else(|_| "fzu-checkin".into());
+    // 通过同目录的无窗口后台启动器运行 `--silent`，登录自启时不会弹出控制台窗口。
+    let exe = super::task_scheduler::background_launcher(&exe);
     format!("\"{exe}\" --silent")
 }
 

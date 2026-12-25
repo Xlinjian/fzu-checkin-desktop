@@ -429,7 +429,7 @@ dependencies = [
 
 [[package]]
 name = "fzu-checkin"
-version = "2.6.6"
+version = "2.6.7"
 dependencies = [
  "aes",
  "base64 0.22.1",

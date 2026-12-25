@@ -39,9 +39,9 @@
     project_root: 'C:\\project\\fzu-checkin（演示数据）',
     config_path: 'C:\\project\\fzu-checkin\\config.yaml',
     config_error: '',
-    desktop_version: '2.6.6',
+    desktop_version: '2.6.7',
     project_version: '1.6.7',
-    cli_version: 'fzu-checkin 2.6.6（演示）',
+    cli_version: 'fzu-checkin 2.6.7（演示）',
     cli_present: true,
     engine_present: true,
     local_src_present: true,
@@ -113,7 +113,7 @@
   }
 
   let navScrollLockUntil = 0;
-  const CONFIG_SECTIONS = ['account', 'location', 'schedule', 'vacation', 'notify', 'yaml'];
+  const CONFIG_SECTIONS = ['account', 'location', 'schedule', 'vacation', 'notify', 'tasks', 'yaml'];
 
   function syncActiveConfigNav() {
     const pane = $('#configScroll');
@@ -751,6 +751,7 @@
         '<p class="about-group-desc">决定签到成功后本程序如何收尾；预演签到不会触发以下动作。</p>',
         `<div class="about-setting about-inline"><span class="about-setting-label">关闭本程序</span>${aboutSelect('quit_after_checkin', quitValue, [['never', '不自动关闭'], ['auto', '仅「按计划运行」后'], ['always', '「立即签到」和「按计划运行」后']])}</div>`,
         '<p class="about-hint">只对从本界面发起的签到生效；Windows 计划任务在后台独立运行，不会关闭本程序。</p>',
+        '<p class="about-hint">每天签到成功一次后，当天后续计划时刻会自动跳过，不会重复签到。</p>',
         aboutCheck('签到成功后关机（仅 Windows 计划任务）', 'shutdown_after_checkin', s.shutdown_after_checkin === true, { hint: '计划任务签到成功后弹出 120 秒关机倒计时，可随时取消。' }),
         '<div class="about-group-title">窗口与外观</div>',
         `<div class="about-setting about-inline"><span class="about-setting-label">打开窗口时显示</span>${aboutSelect('startup_page', startupValue, [['overview', '概览'], ['config', '配置'], ['fmaa', 'FMAA'], ['logs', '运行日志'], ['about', '关于']])}</div>`,

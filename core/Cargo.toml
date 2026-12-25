@@ -1,6 +1,6 @@
 [package]
 name = "fzu-checkin"
-version = "2.6.6"
+version = "2.6.7"
 edition = "2021"
 description = "Rust rewrite of 福大晚点名 (FZU attendance check-in engine + desktop core)"
 license = "MIT"
@@ -12,6 +12,10 @@ path = "src/lib.rs"
 [[bin]]
 name = "fzu-checkin"
 path = "src/main.rs"
+
+[[bin]]
+name = "fzu-checkin-background"
+path = "src/bin/fzu-checkin-background.rs"
 
 [dependencies]
 serde = { version = "1", features = ["derive"] }

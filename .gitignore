@@ -19,6 +19,7 @@ ui/src-tauri/gen/
 *.exe
 !福大晚点名.exe
 !fzu-checkin.exe
+!fzu-checkin-background.exe
 
 # 编辑器与系统文件
 .venv/

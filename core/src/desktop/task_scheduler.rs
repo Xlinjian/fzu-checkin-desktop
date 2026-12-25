@@ -193,8 +193,22 @@ pub fn install_times(root: &Path, moments: &[String]) -> Result<BTreeMap<String,
         .ok()
         .map(|p| p.to_string_lossy().to_string())
         .unwrap_or_else(|| "fzu-checkin".into());
-    let launch = launch_command_native(&exe, true);
+    let launch_exe = background_launcher(&exe);
+    let launch = launch_command_native(&launch_exe, true);
     install_times_with_launch(root, moments, &launch)
+}
+
+/// 计划任务 / 开机自启使用的无窗口启动器：优先同目录下的 GUI 子系统程序
+/// `fzu-checkin-background.exe`（不会弹出控制台窗口）；找不到时才退回直接调用原程序。
+pub fn background_launcher(executable: &str) -> String {
+    let path = Path::new(executable);
+    if let Some(dir) = path.parent() {
+        let candidate = dir.join("fzu-checkin-background.exe");
+        if candidate.is_file() {
+            return candidate.to_string_lossy().to_string();
+        }
+    }
+    executable.to_string()
 }
 
 pub fn install_times_with_launch(
@@ -329,5 +343,23 @@ mod tests {
         assert!(name.starts_with("FzuAutoCheckin-"));
         assert!(name.ends_with("-2135"));
         assert_eq!(name.len(), "FzuAutoCheckin-".len() + 8 + 1 + 4);
+    }
+
+    #[test]
+    fn prefers_windowless_background_launcher_when_present() {
+        let dir = tempfile::tempdir().unwrap();
+        let cli = dir.path().join("fzu-checkin.exe");
+        std::fs::write(&cli, b"").unwrap();
+        let cli_text = cli.to_string_lossy().to_string();
+        // 没有无窗口启动器时退回 CLI 本体，保持旧行为。
+        assert_eq!(background_launcher(&cli_text), cli_text);
+        let background = dir.path().join("fzu-checkin-background.exe");
+        std::fs::write(&background, b"").unwrap();
+        assert_eq!(
+            background_launcher(&cli_text),
+            background.to_string_lossy().to_string()
+        );
+        let launch = launch_command_native(&background_launcher(&cli_text), true);
+        assert!(launch.ends_with("fzu-checkin-background.exe\" --checkin-once --force"));
     }
 }

@@ -85,6 +85,7 @@
             <button class="config-nav-item" type="button" data-section="notify">结果推送</button>
             <div class="config-nav-divider"></div>
             <div class="config-nav-title">高级</div>
+            <button class="config-nav-item" type="button" data-section="tasks">Windows 计划任务</button>
             <button class="config-nav-item" type="button" data-section="yaml">YAML 编辑器</button>
           </aside>
           <div class="card config-pane" id="configScroll" tabindex="0">
@@ -125,6 +126,11 @@
               <div class="check-line"><button class="readonly-check" id="cfg-notify-check" type="button" aria-label="启用结果推送"></button><span class="check-label">启用结果推送</span></div>
               <div class="form-row"><span class="form-label">推送类型</span><div class="form-control"><select class="form-field form-input narrow-field select-like" id="cfg-notify-type" aria-label="推送类型"><option value="serverchan">Server酱</option><option value="windows">Windows 系统</option><option value="none">不推送</option></select></div></div>
               <div class="form-row" id="cfg-notify-key-row"><span class="form-label">推送凭据</span><div class="form-control"><input class="form-field form-input" id="cfg-notify-key" type="text" spellcheck="false" autocomplete="off" aria-label="推送凭据"></div></div>
+            </section>
+            <section class="cfg-section" id="cfg-tasks">
+              <h2>Windows 计划任务</h2>
+              <p class="about-scheduled cfg-tasks-state" id="aboutScheduledState">当前计划时间：—</p>
+              <div class="about-actions cfg-tasks-actions"><button class="btn btn-quiet" id="installTasksBtn" type="button">安装 / 更新</button><button class="btn btn-quiet" id="removeTasksBtn" type="button">移除</button></div>
             </section>
             <section class="cfg-section" id="cfg-yaml">
               <h2>YAML 编辑器</h2>
@@ -206,40 +212,31 @@
       <!-- 关于 -->
       <section class="page scroll-page about-page" id="page-settings" data-page-panel="settings" hidden>
         <div class="about-layout">
-          <div class="about-top">
+          <div class="about-left-col">
             <article class="card about-card">
               <h2>福大晚点名</h2>
               <p class="about-version" id="aboutVersion">桌面版本 v—    项目版本 v—</p>
               <a class="about-link" id="aboutRepoLink" href="https://github.com/Mahiroa/fzu-auto-checkin" target="_blank" rel="noreferrer">https://github.com/Mahiroa/fzu-auto-checkin</a>
               <div class="about-actions"><button class="btn btn-quiet" id="openRepoBtn" type="button">打开项目主页</button><button class="btn btn-quiet" id="copyRepoBtn" type="button">复制地址</button></div>
             </article>
+            <article class="card about-card about-update-card">
+              <div class="card-head"><h2>版本状态</h2><span class="hint">GitHub · Mahiroa/fzu-auto-checkin</span></div>
+              <p class="about-update-state" id="aboutUpdateState">尚未检查更新</p>
+              <p class="about-note" id="aboutUpdateDetail">点击「检查更新」查询上游版本。</p>
+              <div class="update-progress"><div class="update-progress-fill" id="aboutUpdateProgress"></div></div>
+              <div class="about-actions"><button class="btn btn-quiet" id="checkUpdatesBtn" type="button">检查更新</button><button class="btn btn-primary" id="applyUpdatesBtn" type="button" disabled>下载并更新</button></div>
+            </article>
             <article class="card about-card">
-              <div class="card-head"><h2>Windows 计划任务</h2></div>
-              <p class="about-scheduled" id="aboutScheduledState">当前计划时间：—</p>
-              <div class="about-actions"><button class="btn btn-quiet" id="installTasksBtn" type="button">安装 / 更新</button><button class="btn btn-quiet" id="removeTasksBtn" type="button">移除</button></div>
+              <h2>更新时保留的文件</h2>
+              <p class="about-note about-files">—  config.yaml 及 backups/ 备份<br>—  desktop/ 桌面程序与本地偏好 .fzu-desktop-settings.json<br>—  src/config.py 桌面配置路径适配<br>—  server/data/、data/、logs/ 及日志文件<br>—  上一次更新未管理的本地额外文件</p>
+              <p class="about-note">更新前会生成代码备份；失败会自动恢复。建议先关闭其他运行中的签到程序。</p>
             </article>
           </div>
-          <div class="about-bottom">
-            <div class="about-left-col">
-              <article class="card about-card about-settings-card">
-                <div class="card-head"><h2>程序设置</h2><span class="hint">自动保存</span></div>
-                <div class="about-settings" id="aboutSettings"></div>
-              </article>
-            </div>
-            <div class="about-right-col">
-              <article class="card about-card about-update-card">
-                <div class="card-head"><h2>版本状态</h2><span class="hint">GitHub · Mahiroa/fzu-auto-checkin</span></div>
-                <p class="about-update-state" id="aboutUpdateState">尚未检查更新</p>
-                <p class="about-note" id="aboutUpdateDetail">点击「检查更新」查询上游版本。</p>
-                <div class="update-progress"><div class="update-progress-fill" id="aboutUpdateProgress"></div></div>
-                <div class="about-actions"><button class="btn btn-quiet" id="checkUpdatesBtn" type="button">检查更新</button><button class="btn btn-primary" id="applyUpdatesBtn" type="button" disabled>下载并更新</button></div>
-              </article>
-              <article class="card about-card">
-                <h2>更新时保留的文件</h2>
-                <p class="about-note about-files">—  config.yaml 及 backups/ 备份<br>—  desktop/ 桌面程序与本地偏好 .fzu-desktop-settings.json<br>—  src/config.py 桌面配置路径适配<br>—  server/data/、data/、logs/ 及日志文件<br>—  上一次更新未管理的本地额外文件</p>
-                <p class="about-note">更新前会生成代码备份；失败会自动恢复。建议先关闭其他运行中的签到程序。</p>
-              </article>
-            </div>
+          <div class="about-right-col">
+            <article class="card about-card about-settings-card">
+              <div class="card-head"><h2>程序设置</h2><span class="hint">自动保存</span></div>
+              <div class="about-settings" id="aboutSettings"></div>
+            </article>
           </div>
         </div>
       </section>
