@@ -172,6 +172,8 @@ class Device:
         self.nx_main = self.mumu_dir / "nx_main" / "MuMuNxMain.exe" if self.mumu_dir else None
         self.adb = resolve_adb(self.mumu_dir, settings.get("adb_path"))
         self.serial = None if self.auto_detect else self.address
+        # 本次运行是否在启动阶段就隐藏了新开的 MuMu 窗口（供 run() 恢复/关闭时判断）。
+        self.hidden_during_run = False
 
     def instances(self):
         """返回 MuMuManager 报告的全部实例，按实例编号排序。"""
@@ -304,7 +306,7 @@ class Device:
         info = self.instance() or {}
         return bool(info.get("is_android_started") or info.get("is_process_started"))
 
-    def launch(self):
+    def launch(self, *, minimize=False):
         """启动所选实例并等待安卓就绪，返回是否已能连接。
 
         参照 MAA：直接以 `MuMuNxMain.exe -v <实例> --engine_series=<版本> --start-hidden`
@@ -344,30 +346,47 @@ class Device:
             else:
                 raise FmaaError("未找到 MuMu 主程序，请检查 MuMu 安装路径。")
         deadline = time.monotonic() + BOOT_TIMEOUT
+        # 若启用了「签到过程中最小化」且实例是本次新启动的，实例窗口一出现就隐藏，
+        # 不要等安卓完全启动、打开智汇福大之后才最小化（否则启动阶段会占住前台）。
+        pending_minimize = bool(minimize)
         while time.monotonic() < deadline:
-            time.sleep(2)
             info = self.instance() or {}
+            if pending_minimize and info.get("is_process_started"):
+                try:
+                    self.hide_window()
+                    self.hidden_during_run = True
+                    pending_minimize = False
+                    log("已在启动阶段最小化 MuMu 窗口")
+                except FmaaError:
+                    pass
             address = address_of(info)
-            if not (info.get("is_android_started") and address):
-                continue
-            if self.auto_detect:
-                self.serial = address
-            elif address != self.address:
-                raise FmaaError(
-                    f"连接地址 {self.address} 与实例 {self.index} 的实际地址 {address} 不一致。"
-                )
-            if self.ready():
-                return True
+            if info.get("is_android_started") and address:
+                if self.auto_detect:
+                    self.serial = address
+                elif address != self.address:
+                    raise FmaaError(
+                        f"连接地址 {self.address} 与实例 {self.index} 的实际地址 {address} 不一致。"
+                    )
+                if self.ready():
+                    if pending_minimize:
+                        try:
+                            self.hide_window()
+                            self.hidden_during_run = True
+                            log("已在启动阶段最小化 MuMu 窗口")
+                        except FmaaError:
+                            pass
+                    return True
+            time.sleep(1.5)
         raise FmaaError("等待安卓启动超时，请确认 MuMu 已开启本地 ADB 调试。")
 
-    def ensure_connected(self):
+    def ensure_connected(self, *, minimize=False):
         if self.adb is None or not self.adb.is_file():
             raise FmaaError("未找到 adb.exe，请填写正确的 ADB 路径。")
         if self.serial is None:
             self.serial = self.resolve_address()
         if self.serial and self.ready():
             return
-        if self.settings.get("launch_on_failure", True) and self.launch():
+        if self.settings.get("launch_on_failure", True) and self.launch(minimize=minimize):
             return
         if not self.serial:
             raise FmaaError("未检测到运行中的 MuMu 实例，请启动模拟器或开启失败时启动模拟器。")
@@ -391,8 +410,8 @@ class Device:
                  "android.intent.category.LAUNCHER", "-n", ACTIVITY]
         self.shell(*args, timeout=25)
 
-    def start(self):
-        self.ensure_connected()
+    def start(self, *, minimize=False):
+        self.ensure_connected(minimize=minimize)
         log(f"已连接 {self.serial}，打开智汇福大")
         installed = False
         last_error = None
@@ -1187,33 +1206,40 @@ def run(cfg, *, preview=False):
     minimize = bool(settings.get("minimize_emulator", False))
     shutdown_after = bool(settings.get("shutdown_after", False))
     device = Device(settings)
-    minimized = False
     result = None
     with instance_lock(device.index, wait=20):
         already_open = device.is_open()
-        device.start()
         if already_open and (minimize or shutdown_after):
             log("检测到 MuMu 已提前打开，忽略最小化和签到后关闭设置")
-        if minimize and not already_open:
-            try:
-                device.hide_window()
-                minimized = True
-                log("已将 MuMu 窗口最小化")
-            except FmaaError as exc:
-                log(f"最小化 MuMu 窗口失败：{exc}")
+        elif preview and (minimize or shutdown_after):
+            log("签到预演：忽略最小化和签到后关闭设置")
+        # 签到预演，或开始前 MuMu 就已经打开时，两个窗口/关闭设置都不生效。
+        should_minimize = minimize and not preview and not already_open
+        should_shutdown = shutdown_after and not preview and not already_open
+        closed = False
         try:
+            device.start(minimize=should_minimize)
+            if should_minimize and not device.hidden_during_run:
+                # 启动阶段可能因窗口创建稍晚而没隐藏成功，开始签到前再补一次。
+                try:
+                    device.hide_window()
+                    device.hidden_during_run = True
+                    log("已将 MuMu 窗口最小化")
+                except FmaaError as exc:
+                    log(f"最小化 MuMu 窗口失败：{exc}")
             screen = open_service(device, cfg.get("user") or {}, settings.get("login", "quick"))
             result = attend(device, screen, preview)
         finally:
+            minimized = bool(should_minimize and device.hidden_during_run)
             finished = result in ("submitted", "done")
-            if finished and shutdown_after and not preview and not already_open:
+            if finished and should_shutdown:
                 try:
                     device.shutdown()
-                    minimized = False
+                    closed = True
                     log(f"签到流程完成，已关闭 MuMu 实例 {device.index}")
                 except FmaaError as exc:
                     log(f"关闭 MuMu 实例失败：{exc}")
-            if minimized:
+            if minimized and not closed:
                 try:
                     device.show_window()
                 except FmaaError as exc:

@@ -431,7 +431,7 @@ fn harden_config_file(path: &Path) {
 pub fn load_config(path: Option<&Path>) -> Result<Value, String> {
     let path = path.map(Path::to_path_buf).unwrap_or_else(default_config_path);
     if !path.exists() {
-        return Err("缺少 config.yaml：请先 `cp config.example.yaml config.yaml` 并填写真实值。".to_string());
+        return Err("缺少 config.yaml：请先创建 config.yaml 并填写真实值（可在桌面端配置页保存或新建配置）。".to_string());
     }
     harden_config_file(&path);
     let text = fs::read_to_string(&path)
@@ -441,7 +441,7 @@ pub fn load_config(path: Option<&Path>) -> Result<Value, String> {
     })?;
     if !cfg.is_mapping() {
         return Err(
-            "config.yaml 内容为空或顶层结构不对：顶层应该是 user / checkin / vacation / notify 这些配置段，请对照 config.example.yaml 检查缩进。".to_string(),
+            "config.yaml 内容为空或顶层结构不对：顶层应包含 user / checkin / vacation / notify 等配置段，请检查缩进。".to_string(),
         );
     }
 

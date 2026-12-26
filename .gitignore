@@ -1,5 +1,6 @@
 # 本机配置与隐私数据
 config.yaml
+configs/
 .fzu-desktop-settings.json
 backups/
 data/

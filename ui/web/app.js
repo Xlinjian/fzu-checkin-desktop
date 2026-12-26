@@ -39,12 +39,19 @@
     project_root: 'C:\\project\\fzu-checkin（演示数据）',
     config_path: 'C:\\project\\fzu-checkin\\config.yaml',
     config_error: '',
-    desktop_version: '2.6.7',
+    desktop_version: '2.7.0',
     project_version: '1.6.7',
-    cli_version: 'fzu-checkin 2.6.7（演示）',
+    cli_version: 'fzu-checkin 2.7.0（演示）',
     cli_present: true,
     engine_present: true,
     local_src_present: true,
+    profiles: [
+      { id: 'default', name: '默认配置' },
+      { id: 'p2', name: '配置 2' },
+    ],
+    active_profile: 'default',
+    profile_id: 'default',
+    fmaa_allowed: true,
     settings: {
       last_checkin: { date: todayKey, time: '21:35', status: 'success' },
       scheduled_tasks: ['21:35', '21:50'],
@@ -52,6 +59,7 @@
       tray_notifications: false, autostart: false, check_updates_on_start: true,
       autostart_time_limit: false, quit_after_checkin: 'auto', shutdown_after_checkin: false,
       startup_page: 'overview', window_opacity: 1.0,
+      active_profile: 'default',
     },
     config: {
       user: { username: '2020000000', token: 'demo-token-value', password: 'demo-password', phone: 'enc:v1:demo' },
@@ -76,6 +84,345 @@
   let yamlMasked = true;
   let yamlDirty = false;
   let yamlFont = 13;
+
+  // ───────────── 多配置档案（v2.7.0） ─────────────
+  let profilePointerDrag = null;
+  let profileOrderSaving = false;
+  let dragJustEnded = false;
+  let profileMenuProfileId = '';
+  let profileDialogResolve = null;
+  let vacationDialogResolve = null;
+
+  function activeProfileInfo() {
+    const list = state && Array.isArray(state.profiles) ? state.profiles : [];
+    const id = (state && (state.active_profile || state.profile_id)) || 'default';
+    return list.find((p) => p.id === id) || { id, name: id === 'default' ? '默认配置' : id };
+  }
+
+  function fmaaLocked() { return !!(state && state.fmaa_allowed === false); }
+
+  function renderProfiles() {
+    const bar = $('#profileBar');
+    if (!bar || !state) return;
+    const list = Array.isArray(state.profiles) ? state.profiles : [];
+    const activeId = state.active_profile || state.profile_id || 'default';
+    bar.innerHTML = list.map((p) => `<button type="button" class="profile-btn${p.id === activeId ? ' active' : ''}" role="tab" aria-selected="${p.id === activeId ? 'true' : 'false'}" data-profile-id="${esc(p.id)}" title="${esc(p.name)}${p.id === 'default' ? '（默认配置）' : ''} · 按住拖动调整顺序">${esc(p.name)}</button>`).join('');
+    const activeBtn = bar.querySelector('.profile-btn.active');
+    if (activeBtn) {
+      const br = bar.getBoundingClientRect();
+      const ar = activeBtn.getBoundingClientRect();
+      if (ar.left < br.left || ar.right > br.right) bar.scrollLeft += (ar.left - br.left) - 8;
+    }
+  }
+
+  function profileOrderIds() {
+    const bar = $('#profileBar');
+    if (!bar) return [];
+    return [...bar.querySelectorAll('.profile-btn')].map((b) => b.dataset.profileId).filter(Boolean);
+  }
+
+  async function saveProfileOrderFromDom() {
+    if (profileOrderSaving) return;
+    const ids = profileOrderIds();
+    const before = (state && Array.isArray(state.profiles) ? state.profiles : []).map((p) => p.id);
+    if (JSON.stringify(ids) === JSON.stringify(before)) return;
+    profileOrderSaving = true;
+    try {
+      const res = await invoke('profile_reorder', { order: ids });
+      if (!res || !res.ok) { showToast((res && res.message) || '调整顺序失败'); renderProfiles(); return; }
+      applyProfileMeta(res);
+      showToast('已调整配置顺序');
+    } catch (err) {
+      showToast('调整顺序失败：' + err);
+      renderProfiles();
+    } finally {
+      profileOrderSaving = false;
+    }
+  }
+
+  function cancelProfilePointerDrag() {
+    const drag = profilePointerDrag;
+    if (!drag) return;
+    profilePointerDrag = null;
+    drag.button.classList.remove('dragging');
+    document.body.classList.remove('profile-dragging');
+    try {
+      if (drag.button.hasPointerCapture && drag.button.hasPointerCapture(drag.pointerId)) drag.button.releasePointerCapture(drag.pointerId);
+    } catch (_) {}
+    renderProfiles();
+  }
+
+  function endProfilePointerDrag(e, cancelled) {
+    const drag = profilePointerDrag;
+    if (!drag || drag.pointerId !== e.pointerId) return;
+    profilePointerDrag = null;
+    document.body.classList.remove('profile-dragging');
+    drag.button.classList.remove('dragging');
+    try {
+      if (drag.button.hasPointerCapture && drag.button.hasPointerCapture(e.pointerId)) drag.button.releasePointerCapture(e.pointerId);
+    } catch (_) {}
+    if (cancelled) {
+      if (drag.dragging) {
+        dragJustEnded = true;
+        setTimeout(() => { dragJustEnded = false; }, 250);
+      }
+      renderProfiles();
+      return;
+    }
+    if (!drag.dragging) return;
+    dragJustEnded = true;
+    setTimeout(() => { dragJustEnded = false; }, 250);
+    saveProfileOrderFromDom();
+  }
+
+  function applyProfileMeta(res) {
+    if (!res || !res.ok || !state) return false;
+    if (Array.isArray(res.profiles)) state.profiles = res.profiles;
+    if (res.active_profile) {
+      state.active_profile = res.active_profile;
+      state.profile_id = res.active_profile;
+      if (state.settings) state.settings.active_profile = res.active_profile;
+    }
+    if (typeof res.fmaa_allowed === 'boolean') state.fmaa_allowed = res.fmaa_allowed;
+    if (res.settings) state.settings = res.settings;
+    renderProfiles();
+    if (fmaaLocked() && fmaaSaveTimer) { clearTimeout(fmaaSaveTimer); fmaaSaveTimer = 0; }
+    renderFmaa();
+    setFmaaState(fmaaLocked() ? '仅排序第一的配置可使用 FMAA' : '修改后自动保存');
+    updateRunButtons(runWasRunning === true);
+    return true;
+  }
+
+  async function flushFmaaPending() {
+    if (fmaaSaveTimer) { clearTimeout(fmaaSaveTimer); fmaaSaveTimer = 0; await saveFmaaAuto(); }
+    for (let i = 0; i < 40 && fmaaSaving; i++) await new Promise((resolve) => setTimeout(resolve, 50));
+  }
+
+  function closeProfileMenu() {
+    const menu = $('#profileMenu');
+    if (menu) menu.hidden = true;
+    profileMenuProfileId = '';
+  }
+
+  function openProfileMenu(id, x, y) {
+    const menu = $('#profileMenu');
+    if (!menu) return;
+    profileMenuProfileId = id;
+    const del = menu.querySelector('[data-profile-action="delete"]');
+    if (del) { del.disabled = id === 'default'; del.title = id === 'default' ? '默认配置不能删除' : ''; }
+    menu.hidden = false;
+    menu.style.left = '0px';
+    menu.style.top = '0px';
+    const rect = menu.getBoundingClientRect();
+    menu.style.left = Math.max(8, Math.min(x, window.innerWidth - rect.width - 8)) + 'px';
+    menu.style.top = Math.max(8, Math.min(y, window.innerHeight - rect.height - 8)) + 'px';
+  }
+
+  function openProfileDialog(opts = {}) {
+    return new Promise((resolve) => {
+      const dialog = $('#profileDialog');
+      if (!dialog) { resolve({ action: 'cancel', value: '' }); return; }
+      if (dialog.open) { resolve({ action: 'cancel', value: '' }); return; }
+      if (profileDialogResolve) { profileDialogResolve({ action: 'cancel', value: '' }); profileDialogResolve = null; }
+      setText('profileDialogTitle', opts.title || '配置');
+      setText('profileDialogMsg', opts.message || '');
+      const inputRow = $('#profileDialogInputRow');
+      const input = $('#profileNameInput');
+      if (inputRow) inputRow.hidden = !opts.input;
+      if (input) input.value = opts.value || '';
+      const extra = $('#profileDialogExtraBtn');
+      const hasExtra = Boolean(opts.extraText);
+      if (extra) {
+        extra.hidden = !hasExtra;
+        extra.disabled = !hasExtra;
+        extra.tabIndex = hasExtra ? 0 : -1;
+        extra.textContent = hasExtra ? opts.extraText : '';
+      }
+      const ok = $('#profileDialogOkBtn');
+      if (ok) ok.textContent = opts.okText || '确定';
+      const cancel = $('#profileDialogCancelBtn');
+      if (cancel) cancel.textContent = opts.cancelText || '取消';
+      profileDialogResolve = resolve;
+      if (typeof dialog.showModal === 'function') { if (!dialog.open) dialog.showModal(); }
+      else dialog.setAttribute('open', '');
+      setTimeout(() => {
+        try {
+          if (opts.input && input) { input.focus(); input.select(); }
+          else if (opts.focusCancel && cancel) cancel.focus();
+          else if (ok) ok.focus();
+        } catch (_) {}
+      }, 30);
+    });
+  }
+
+  function closeProfileDialog(action = 'cancel') {
+    const dialog = $('#profileDialog');
+    const input = $('#profileNameInput');
+    const value = input ? String(input.value || '').trim() : '';
+    const fn = profileDialogResolve;
+    profileDialogResolve = null;
+    if (dialog && dialog.open) dialog.close();
+    if (fn) fn({ action, value });
+  }
+
+  function openVacationDialog() {
+    return new Promise((resolve) => {
+      const dialog = $('#vacationDialog');
+      if (!dialog) { resolve({ action: 'cancel' }); return; }
+      if (dialog.open) { resolve({ action: 'cancel' }); return; }
+      if (vacationDialogResolve) { vacationDialogResolve({ action: 'cancel' }); vacationDialogResolve = null; }
+      for (const id of ['vacNameInput', 'vacStartInput', 'vacEndInput']) {
+        const el = document.getElementById(id);
+        if (el) el.value = '';
+      }
+      vacationDialogResolve = resolve;
+      if (typeof dialog.showModal === 'function') { if (!dialog.open) dialog.showModal(); }
+      else dialog.setAttribute('open', '');
+      setTimeout(() => { try { const name = $('#vacNameInput'); if (name) name.focus(); } catch (_) {} }, 30);
+    });
+  }
+
+  function closeVacationDialog(action = 'cancel') {
+    const dialog = $('#vacationDialog');
+    const nameEl = $('#vacNameInput');
+    const startEl = $('#vacStartInput');
+    const endEl = $('#vacEndInput');
+    const result = {
+      action,
+      name: nameEl ? String(nameEl.value || '').trim() : '',
+      start: startEl ? String(startEl.value || '') : '',
+      end: endEl ? String(endEl.value || '') : '',
+    };
+    const fn = vacationDialogResolve;
+    vacationDialogResolve = null;
+    if (dialog && dialog.open) dialog.close();
+    if (fn) fn(result);
+  }
+
+  async function switchProfile(id) {
+    if (!state) return;
+    const activeId = state.active_profile || state.profile_id || 'default';
+    if (id === activeId) return;
+    if (runWasRunning || startBusy) { showToast('签到任务运行中，完成后再切换配置'); return; }
+    const list = Array.isArray(state.profiles) ? state.profiles : [];
+    const target = list.find((p) => p.id === id);
+    if (!target) { showToast('找不到该配置'); return; }
+    await flushFmaaPending();
+    if (formDirty || yamlDirty) {
+      if (formDirty && yamlDirty) { showToast('普通表单和 YAML 都有修改，请先点击「保存配置」处理后切换'); return; }
+      const answer = await openProfileDialog({
+        title: '切换配置',
+        message: `「${activeProfileInfo().name}」有未保存的修改。\n切换到「${target.name}」前，是否保存这些修改？`,
+        extraText: '放弃修改并切换',
+        okText: '保存并切换',
+        cancelText: '取消',
+        focusCancel: true,
+      });
+      if (answer.action === 'cancel') return;
+      if (answer.action === 'ok') {
+        const saved = await saveActiveConfig();
+        if (!saved) return;
+      }
+    }
+    try {
+      const res = await invoke('profile_switch', { profileId: id });
+      if (!res || !res.ok) { showToast((res && res.message) || '切换配置失败'); return; }
+      runStateRev = null;
+      runWasRunning = false;
+      activeLog = null;
+      showLogEmpty();
+      await refreshState(false);
+      showToast(`已切换到「${target.name}」`);
+    } catch (err) {
+      showToast('切换配置失败：' + err);
+    }
+  }
+
+  async function createProfile() {
+    if (!hasTauri) { showToast('演示模式：不会新增配置'); return; }
+    if (runWasRunning || startBusy) { showToast('签到任务运行中，完成后再新增配置'); return; }
+    await flushFmaaPending();
+    try {
+      const res = await invoke('profile_create');
+      if (!res || !res.ok) { showToast((res && res.message) || '新增配置失败'); return; }
+      await refreshState(false);
+      const entry = (state && state.profiles || []).find((p) => p.id === res.created);
+      showToast(entry ? `已新增「${entry.name}」` : '已新增配置');
+    } catch (err) {
+      showToast('新增配置失败：' + err);
+    }
+  }
+
+  async function duplicateProfile(id) {
+    if (!hasTauri) { showToast('演示模式：不会复制配置'); return; }
+    if (runWasRunning || startBusy) { showToast('签到任务运行中，完成后再复制配置'); return; }
+    await flushFmaaPending();
+    try {
+      const res = await invoke('profile_duplicate', { profileId: id });
+      if (!res || !res.ok) { showToast((res && res.message) || '复制配置失败'); return; }
+      await refreshState(false);
+      const entry = (state && state.profiles || []).find((p) => p.id === res.created);
+      showToast(entry ? `已复制为「${entry.name}」` : '已复制配置');
+    } catch (err) {
+      showToast('复制配置失败：' + err);
+    }
+  }
+
+  async function renameProfile(id) {
+    if (!hasTauri || !state) return;
+    const entry = (state.profiles || []).find((p) => p.id === id);
+    if (!entry) return;
+    const answer = await openProfileDialog({
+      title: '重命名配置',
+      message: '输入新的配置名称（最多 24 个字符）：',
+      input: true,
+      value: entry.name,
+      okText: '保存',
+    });
+    if (answer.action !== 'ok') return;
+    if (!answer.value) { showToast('配置名称不能为空'); return; }
+    try {
+      const res = await invoke('profile_rename', { profileId: id, name: answer.value });
+      if (!res || !res.ok) { showToast((res && res.message) || '重命名失败'); return; }
+      applyProfileMeta(res);
+      showToast('已重命名配置');
+    } catch (err) {
+      showToast('重命名失败：' + err);
+    }
+  }
+
+  async function deleteProfile(id) {
+    if (!hasTauri || !state) return;
+    if (id === 'default') { showToast('默认配置不能删除'); return; }
+    const entry = (state.profiles || []).find((p) => p.id === id);
+    if (!entry) return;
+    if (runWasRunning || startBusy) { showToast('签到任务运行中，完成后再删除配置'); return; }
+    const answer = await openProfileDialog({
+      title: '删除配置',
+      message: `确定删除配置「${entry.name}」吗？\n将同时删除它的配置、备份、日志、数据和该配置的 Windows 计划任务，此操作无法恢复。`,
+      okText: '删除',
+      focusCancel: true,
+    });
+    if (answer.action !== 'ok') return;
+    await flushFmaaPending();
+    const activeBefore = state.active_profile || state.profile_id || 'default';
+    try {
+      const res = await invoke('profile_delete', { profileId: id });
+      if (!res || !res.ok) { showToast((res && res.message) || '删除配置失败'); return; }
+      if (res.active_profile !== activeBefore) {
+        runStateRev = null;
+        runWasRunning = false;
+        activeLog = null;
+        showLogEmpty();
+        await refreshState(false);
+      } else {
+        applyProfileMeta(res);
+      }
+      showToast(`已删除配置「${entry.name}」`);
+    } catch (err) {
+      showToast('删除配置失败：' + err);
+    }
+  }
 
   // ───────────── theme ─────────────
   function themePreference() {
@@ -306,6 +653,26 @@
     applyYamlZoom();
   }
 
+  function timeInputValue(value) {
+    const s = String(value ?? '').trim().replace('：', ':');
+    const m = s.match(/^(\d{1,2}):(\d{2})(?::\d{2})?$/);
+    if (!m) return '';
+    const hour = Number(m[1]);
+    const minute = Number(m[2]);
+    if (hour > 23 || minute > 59) return '';
+    return `${String(hour).padStart(2, '0')}:${String(minute).padStart(2, '0')}`;
+  }
+
+  function dateInputValue(value) {
+    const s = String(value ?? '').trim().replace(/[./]/g, '-');
+    const m = s.match(/^(\d{4})-(\d{1,2})-(\d{1,2})$/);
+    if (!m) return '';
+    const month = Number(m[2]);
+    const day = Number(m[3]);
+    if (month < 1 || month > 12 || day < 1 || day > 31) return '';
+    return `${m[1]}-${String(month).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
+  }
+
   function loadFormDraft() {
     const c = state.config || {};
     const user = c.user || {};
@@ -384,7 +751,8 @@
       const el = document.getElementById(id);
       if (!el) continue;
       el.dataset.form = path;
-      el.value = get(d, path, '');
+      const raw = get(d, path, '');
+      el.value = (id === 'cfg-window-start' || id === 'cfg-window-end') ? timeInputValue(raw) : raw;
     }
     const notifyType = $('#cfg-notify-type');
     if (notifyType) { notifyType.dataset.form = 'notify.type'; notifyType.value = d.notify.type === 'windows' || d.notify.type === 'none' ? d.notify.type : 'serverchan'; }
@@ -411,8 +779,8 @@
       vacEl.innerHTML = d.vacation.skip_ranges.map((r, i) => `
         <div class="vac-row">
           <input class="form-field vac-name" data-form="vacation.skip_ranges.${i}.name" value="${esc(r.name)}" placeholder="名称" aria-label="假期名称">
-          <input class="form-field" data-form="vacation.skip_ranges.${i}.start" value="${esc(r.start)}" placeholder="开始 YYYY-MM-DD" aria-label="开始日期">
-          <input class="form-field" data-form="vacation.skip_ranges.${i}.end" value="${esc(r.end)}" placeholder="结束 YYYY-MM-DD" aria-label="结束日期">
+          <input class="form-field" type="date" data-form="vacation.skip_ranges.${i}.start" value="${esc(dateInputValue(r.start))}" aria-label="开始日期">
+          <input class="form-field" type="date" data-form="vacation.skip_ranges.${i}.end" value="${esc(dateInputValue(r.end))}" aria-label="结束日期">
           <button class="icon-remove" type="button" data-remove-vac="${i}" aria-label="删除假期">−</button>
         </div>`).join('');
     }
@@ -428,12 +796,14 @@
   let fmaaSaving = false;
   let fmaaSaveQueued = false;
 
-  function setFmaaState(text) { setText('fmaaState', text); }
+  // FMAA 工具栏不再显示「修改后自动保存 / 正在自动保存…」等状态文字。
+  function setFmaaState() {}
 
   // FMAA 所有修改自动写回 config.yaml；成功不弹提示，只更新工具栏的轻量状态文字。
   async function saveFmaaAuto() {
     if (!fmaaDraft) return;
     if (fmaaSaveTimer) { clearTimeout(fmaaSaveTimer); fmaaSaveTimer = 0; }
+    if (fmaaLocked()) { setFmaaState('仅排序第一的配置可使用 FMAA'); return; }
     if (!hasTauri) return;
     if (fmaaSaving) { fmaaSaveQueued = true; return; }
     fmaaSaving = true;
@@ -442,8 +812,17 @@
     try {
       const res = await invoke('save_fmaa', { draft });
       if (res && res.ok) {
-        setFmaaState(res.saved ? '已自动保存' : '已是最新');
-        if (state && state.config) state.config.fmaa = { ...(state.config.fmaa || {}), ...draft };
+        if (state) {
+          state.config = state.config || {};
+          state.config.fmaa = { ...(state.config.fmaa || {}), ...draft };
+          if (typeof res.config_yaml === 'string') state.config_yaml = res.config_yaml;
+          const ed = $('#yamlEditor');
+          if (ed && !yamlDirty) {
+            const scrollTop = ed.scrollTop;
+            ed.value = yamlSource(yamlMasked);
+            ed.scrollTop = scrollTop;
+          }
+        }
         renderOverview();
       } else {
         setFmaaState('自动保存失败');
@@ -459,7 +838,7 @@
   }
 
   function scheduleFmaaSave(delay = 650) {
-    if (!hasTauri || !fmaaDraft) return;
+    if (!hasTauri || !fmaaDraft || fmaaLocked()) return;
     if (fmaaSaveTimer) clearTimeout(fmaaSaveTimer);
     setFmaaState('正在输入…');
     fmaaSaveTimer = setTimeout(() => { fmaaSaveTimer = 0; saveFmaaAuto(); }, delay);
@@ -493,11 +872,28 @@
     if (!fmaaDraft && state) loadFmaaDraft();
     if (!fmaaDraft) return;
     const d = fmaaDraft;
+    const locked = fmaaLocked();
+    const chip = $('#fmaaProfileChip');
+    if (chip) {
+      const firstProfile = state && Array.isArray(state.profiles) ? state.profiles[0] : null;
+      chip.textContent = firstProfile ? firstProfile.name : '未配置';
+      chip.title = firstProfile ? `FMAA 当前执行配置（排序第一）：${firstProfile.name}` : '没有可用的配置';
+    }
+    const notice = $('#fmaaFirstOnlyNotice');
+    if (notice) notice.hidden = !locked;
+    const page = $('#page-fmaa');
+    if (page) page.classList.toggle('is-locked', locked);
+    const grid = $('#page-fmaa .fmaa-grid');
+    if (grid) { grid.inert = locked; grid.setAttribute('aria-disabled', locked ? 'true' : 'false'); }
+    const previewBtn = $('#fmaaPreviewBtn');
+    if (previewBtn) previewBtn.disabled = locked || runWasRunning === true;
+    const testBtn = $('#fmaaTestBtn');
+    if (testBtn) testBtn.disabled = locked || fmaaTestBusy === true;
     const modes = [
-      ['disabled', '关闭', '仅使用常规签到'],
-      ['fallback', '失败时兜底', '常规签到失败后改用 MuMu'],
-      ['fallback_skip_sms', '失败时兜底且跳过验证', '常规失败改用 MuMu，验证码不弹窗直接跳过'],
-      ['takeover', '完全接管', '直接通过 MuMu 签到'],
+      ['disabled', '关闭', '只用常规签到'],
+      ['fallback', '失败时兜底', '常规失败后改用 MuMu'],
+      ['fallback_skip_sms', '失败时兜底且跳过验证', '常规失败后改用 MuMu，不弹窗验证码'],
+      ['takeover', '完全接管', '直接通过 MuMu 完成签到'],
     ];
     const modesEl = $('#fmaaModes');
     if (modesEl) {
@@ -583,7 +979,7 @@
     if (now) { now.disabled = busy; now.textContent = running ? '运行中…' : (startBusy ? '正在启动…' : '立即签到'); }
     const planned = $('#logPlannedBtn'); if (planned) planned.disabled = busy;
     const stop = $('#logStopBtn'); if (stop) { stop.disabled = !running || stopBusy; stop.textContent = stopBusy ? '正在停止…' : '停止'; }
-    const preview = $('#fmaaPreviewBtn'); if (preview) preview.disabled = busy;
+    const preview = $('#fmaaPreviewBtn'); if (preview) preview.disabled = busy || fmaaLocked();
     const overview = $('#checkinBtn'); if (overview) overview.disabled = busy;
   }
 
@@ -634,6 +1030,7 @@
 
   async function startCheckin(mode) {
     if (!hasTauri) { showToast('演示模式：未连接实际签到引擎'); return; }
+    if (mode === 'preview' && fmaaLocked()) { showToast('仅排序第一的配置可以使用 FMAA'); return; }
     if (startBusy) return;
     startBusy = true;
     updateRunButtons(runWasRunning === true);
@@ -715,6 +1112,30 @@
     return `<select class="about-select" data-pref-select="${escapeAttr(key)}">${options.map(([v, label]) => `<option value="${escapeAttr(v)}" ${v === value ? 'selected' : ''}>${esc(label)}</option>`).join('')}</select>`;
   }
 
+  function renderAutoPill() {
+    const pill = $('#autoPill');
+    if (!pill) return;
+    const s = (state && state.settings) || {};
+    const profiles = Array.isArray(s.profiles) ? s.profiles : [];
+    const activeTasks = Array.isArray(s.scheduled_tasks) ? s.scheduled_tasks.map(String).filter(Boolean) : [];
+    const taskEntries = profiles.length
+      ? profiles.filter((p) => p && Array.isArray(p.scheduled_tasks) && p.scheduled_tasks.length > 0)
+      : (activeTasks.length ? [{ scheduled_tasks: activeTasks }] : []);
+    const taskCount = taskEntries.reduce((n, p) => n + p.scheduled_tasks.length, 0);
+    const autostart = s.autostart === true;
+    const on = taskCount > 0 || autostart;
+    pill.classList.toggle('off', !on);
+    pill.setAttribute('aria-label', on ? '自动调度已开启' : '自动调度未开启');
+    if (on) {
+      const parts = [];
+      if (taskCount > 0) parts.push(`${taskEntries.length} 个配置已安装计划任务（共 ${taskCount} 个时刻）`);
+      if (autostart) parts.push('已开启开机自启（后台静默调度）');
+      pill.title = `自动调度已开启：${parts.join('；')}。`;
+    } else {
+      pill.title = '尚未安装 Windows 计划任务，也未开启开机自启。可到「配置 → Windows 计划任务」安装，或在「关于 → 程序设置」开启开机自启。';
+    }
+  }
+
   function renderUpdateCard() {
     setText('aboutUpdateState', updateInfo.state);
     setText('aboutUpdateDetail', updateInfo.detail);
@@ -765,6 +1186,7 @@
       btn.setAttribute('aria-pressed', active ? 'true' : 'false');
     });
     renderUpdateCard();
+    renderAutoPill();
   }
 
   const prefPending = [];
@@ -1004,6 +1426,7 @@
 
   async function testFmaa() {
     if (!hasTauri) { showToast('演示模式：未连接 MuMu 测试'); return; }
+    if (fmaaLocked()) { showToast('仅排序第一的配置可以使用 FMAA'); return; }
     if (fmaaTestBusy) return;
     fmaaTestBusy = true;
     const btn = $('#fmaaTestBtn');
@@ -1029,7 +1452,7 @@
       if (timingEl) timingEl.textContent = '—';
     } finally {
       fmaaTestBusy = false;
-      if (btn) { btn.disabled = false; btn.textContent = '截图测试'; }
+      if (btn) { btn.disabled = fmaaLocked(); btn.textContent = '截图测试'; }
     }
   }
 
@@ -1068,12 +1491,13 @@
 
   function renderAll() {
     if (!state) return;
+    renderProfiles();
     renderOverview();
     loadFormDraft();
     renderConfig();
     loadFmaaDraft();
     renderFmaa();
-    if (!fmaaSaving) setFmaaState('修改后自动保存');
+    if (!fmaaSaving) setFmaaState(fmaaLocked() ? '仅排序第一的配置可使用 FMAA' : '修改后自动保存');
     renderSettings();
     setStatus();
   }
@@ -1098,14 +1522,15 @@
     }
     renderAll();
     if (currentPage === 'logs') await ensureLogLoaded();
+    setText('configState', '已从磁盘读取');
     if (showMessage) showToast(state._demo ? '已重新加载演示数据' : '已重新读取真实配置与偏好');
   }
 
   async function saveActiveConfig() {
     const btn = $('#saveConfigBtn');
     const ed = $('#yamlEditor');
-    if (!hasTauri) { showToast('演示模式：不会写回配置'); return; }
-    if (!ed) return;
+    if (!hasTauri) { showToast('演示模式：不会写回配置'); return false; }
+    if (!ed) return false;
     let mode = 'yaml';
     if (formDirty && yamlDirty) {
       mode = window.confirm('普通表单和 YAML 编辑器都有修改。\n确定：保存 YAML；取消：保存普通表单。') ? 'yaml' : 'form';
@@ -1115,27 +1540,33 @@
       mode = 'form';
     }
     if (btn) { btn.disabled = true; btn.textContent = '保存中…'; }
+    let ok = false;
     try {
       const res = mode === 'form'
         ? await invoke('save_config_form', { form: formDraft })
         : await invoke('save_config_yaml', { rawText: ed.value, masked: yamlMasked });
       if (res && res.ok) {
+        ok = true;
         if (res.saved) {
           await refreshState(false);
+          resetYamlEditor();
           setText('configState', '已保存');
           showToast(res.message || '配置已保存并生成备份');
         } else {
           setText('configState', '已从磁盘读取');
           showToast(res.message || '配置未变化');
         }
+        formDirty = false;
+        yamlDirty = false;
       } else {
-        window.alert((res && res.message) || '无法保存配置');
+        showToast((res && res.message) || '无法保存配置');
       }
     } catch (err) {
-      window.alert('无法保存配置：' + err);
+      showToast('无法保存配置：' + err);
     } finally {
       if (btn) { btn.disabled = false; btn.textContent = '保存配置'; }
     }
+    return ok;
   }
 
   async function restoreBackup() {
@@ -1166,12 +1597,6 @@
     if (maxBtn) maxBtn.addEventListener('click', () => { if (nativeWin && nativeWin.toggleMaximize) nativeWin.toggleMaximize(); else showToast('窗口控制仅在桌面应用中可用'); });
     const closeBtn = $('#winCloseBtn');
     if (closeBtn) closeBtn.addEventListener('click', () => { if (nativeWin && nativeWin.close) nativeWin.close(); else showToast('窗口控制仅在桌面应用中可用'); });
-    const titlebar = $('#titlebar');
-    if (titlebar) titlebar.addEventListener('dblclick', (e) => {
-      if (e.target.closest('.window-controls')) return;
-      if (nativeWin && nativeWin.toggleMaximize) nativeWin.toggleMaximize();
-    });
-
     $$('.tab').forEach((tab) => {
       tab.addEventListener('click', (e) => {
         e.preventDefault();
@@ -1297,9 +1722,8 @@
         if (btn.id === 'addTimeBtn') {
           const inp = $('#cfg-new-time');
           const raw = inp ? inp.value.trim() : '';
-          if (!/^\d{1,2}:\d{2}$/.test(raw)) { showToast('请输入 HH:MM 格式的时间'); return; }
-          const [hh, mm] = raw.split(':');
-          const val = `${hh.padStart(2, '0')}:${mm}`;
+          const val = timeInputValue(raw);
+          if (!val) { showToast('请选择签到时刻'); if (inp && typeof inp.showPicker === 'function') { try { inp.showPicker(); } catch (_) {} } return; }
           if (formDraft.checkin.schedule.times.includes(val)) { showToast('签到时刻已存在'); return; }
           formDraft.checkin.schedule.times.push(val);
           if (inp) inp.value = '';
@@ -1310,7 +1734,9 @@
           markDirty(); renderConfig(); return;
         }
         if (btn.id === 'cfg-add-vacation') {
-          formDraft.vacation.skip_ranges.push({ name: '', start: '', end: '' });
+          const answer = await openVacationDialog();
+          if (answer.action !== 'ok') return;
+          formDraft.vacation.skip_ranges.push({ name: answer.name, start: answer.start, end: answer.end });
           markDirty(); renderConfig(); return;
         }
         if (btn.dataset.removeTime !== undefined) {
@@ -1465,6 +1891,149 @@
     const calCloseBtn = $('#calendarCloseBtn'); if (calCloseBtn) calCloseBtn.addEventListener('click', calendarClose);
     const calCancelBtn = $('#calendarCancelBtn'); if (calCancelBtn) calCancelBtn.addEventListener('click', calendarClose);
     const calApplyBtn = $('#calendarApplyBtn'); if (calApplyBtn) calApplyBtn.addEventListener('click', applyCalendarSelection);
+
+    // 配置档案按钮：点击切换、拖动排序、右键菜单、+ 新增。
+    const profileBarEl = $('#profileBar');
+    if (profileBarEl) {
+      profileBarEl.addEventListener('click', (e) => {
+        const btn = e.target.closest('.profile-btn');
+        if (!btn || dragJustEnded) return;
+        switchProfile(btn.dataset.profileId || '');
+      });
+      profileBarEl.addEventListener('contextmenu', (e) => {
+        const btn = e.target.closest('.profile-btn');
+        if (!btn) return;
+        e.preventDefault();
+        openProfileMenu(btn.dataset.profileId || '', e.clientX, e.clientY);
+      });
+      // 用 Pointer Events 实现拖动排序，监听 window 的移动/抬起事件，
+      // 即使鼠标拖出窄配置条区域也能正常落位，避免 HTML5 拖放丢 drop 的问题。
+      profileBarEl.addEventListener('pointerdown', (e) => {
+        if (e.button !== 0 || profilePointerDrag) return;
+        const btn = e.target.closest('.profile-btn');
+        if (!btn) return;
+        profilePointerDrag = {
+          pointerId: e.pointerId,
+          button: btn,
+          startX: e.clientX,
+          startY: e.clientY,
+          dragging: false,
+        };
+        try { btn.setPointerCapture(e.pointerId); } catch (_) {}
+      });
+    }
+    window.addEventListener('pointermove', (e) => {
+      const drag = profilePointerDrag;
+      if (!drag || drag.pointerId !== e.pointerId || !profileBarEl) return;
+      if (!drag.dragging) {
+        if (Math.hypot(e.clientX - drag.startX, e.clientY - drag.startY) < 6) return;
+        drag.dragging = true;
+        drag.button.classList.add('dragging');
+        document.body.classList.add('profile-dragging');
+      }
+      e.preventDefault();
+      const siblings = [...profileBarEl.querySelectorAll('.profile-btn')].filter((b) => b !== drag.button);
+      let insertBefore = null;
+      for (const sib of siblings) {
+        const rect = sib.getBoundingClientRect();
+        if (e.clientX < rect.left + rect.width / 2) { insertBefore = sib; break; }
+      }
+      if (insertBefore) {
+        if (drag.button.nextElementSibling !== insertBefore) profileBarEl.insertBefore(drag.button, insertBefore);
+      } else if (profileBarEl.lastElementChild !== drag.button) {
+        profileBarEl.appendChild(drag.button);
+      }
+      const barRect = profileBarEl.getBoundingClientRect();
+      if (e.clientX < barRect.left + 22) profileBarEl.scrollLeft -= 14;
+      else if (e.clientX > barRect.right - 22) profileBarEl.scrollLeft += 14;
+    });
+    window.addEventListener('pointerup', (e) => endProfilePointerDrag(e, false));
+    window.addEventListener('pointercancel', (e) => endProfilePointerDrag(e, true));
+    const profileAddEl = $('#profileAddBtn');
+    if (profileAddEl) profileAddEl.addEventListener('click', () => createProfile());
+    const profileMenuEl = $('#profileMenu');
+    if (profileMenuEl) {
+      profileMenuEl.addEventListener('click', async (e) => {
+        const item = e.target.closest('.profile-menu-item');
+        if (!item || item.disabled) return;
+        const id = profileMenuProfileId;
+        const action = item.dataset.profileAction;
+        closeProfileMenu();
+        if (!id) return;
+        if (action === 'rename') await renameProfile(id);
+        else if (action === 'duplicate') await duplicateProfile(id);
+        else if (action === 'delete') await deleteProfile(id);
+      });
+    }
+    document.addEventListener('click', (e) => {
+      const menu = $('#profileMenu');
+      if (menu && !menu.hidden && !menu.contains(e.target)) closeProfileMenu();
+    });
+    window.addEventListener('blur', () => { closeProfileMenu(); cancelProfilePointerDrag(); });
+    document.addEventListener('keydown', (e) => { if (e.key === 'Escape') closeProfileMenu(); });
+    const profileDialogEl = $('#profileDialog');
+    if (profileDialogEl) {
+      profileDialogEl.addEventListener('cancel', (e) => { e.preventDefault(); closeProfileDialog('cancel'); });
+      profileDialogEl.addEventListener('close', () => {
+        if (profileDialogResolve) { const fn = profileDialogResolve; profileDialogResolve = null; fn({ action: 'cancel', value: '' }); }
+      });
+    }
+    const profileDialogCloseEl = $('#profileDialogCloseBtn');
+    if (profileDialogCloseEl) profileDialogCloseEl.addEventListener('click', () => closeProfileDialog('cancel'));
+    const profileDialogCancelEl = $('#profileDialogCancelBtn');
+    if (profileDialogCancelEl) profileDialogCancelEl.addEventListener('click', () => closeProfileDialog('cancel'));
+    const profileDialogExtraEl = $('#profileDialogExtraBtn');
+    if (profileDialogExtraEl) profileDialogExtraEl.addEventListener('click', () => closeProfileDialog('extra'));
+    const profileDialogOkEl = $('#profileDialogOkBtn');
+    if (profileDialogOkEl) profileDialogOkEl.addEventListener('click', () => {
+      const inputRow = $('#profileDialogInputRow');
+      const input = $('#profileNameInput');
+      if (inputRow && !inputRow.hidden && input && !String(input.value || '').trim()) {
+        showToast('配置名称不能为空');
+        try { input.focus(); } catch (_) {}
+        return;
+      }
+      closeProfileDialog('ok');
+    });
+    const profileNameInputEl = $('#profileNameInput');
+    if (profileNameInputEl) profileNameInputEl.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') { e.preventDefault(); if (profileDialogOkEl) profileDialogOkEl.click(); }
+    });
+
+    const vacationDialogEl = $('#vacationDialog');
+    if (vacationDialogEl) {
+      vacationDialogEl.addEventListener('cancel', (e) => { e.preventDefault(); closeVacationDialog('cancel'); });
+      vacationDialogEl.addEventListener('close', () => {
+        if (vacationDialogResolve) { const fn = vacationDialogResolve; vacationDialogResolve = null; fn({ action: 'cancel' }); }
+      });
+    }
+    const vacationCloseEl = $('#vacationDialogCloseBtn');
+    if (vacationCloseEl) vacationCloseEl.addEventListener('click', () => closeVacationDialog('cancel'));
+    const vacationCancelEl = $('#vacationDialogCancelBtn');
+    if (vacationCancelEl) vacationCancelEl.addEventListener('click', () => closeVacationDialog('cancel'));
+    const vacationOkEl = $('#vacationDialogOkBtn');
+    if (vacationOkEl) vacationOkEl.addEventListener('click', () => {
+      const startEl = $('#vacStartInput');
+      const endEl = $('#vacEndInput');
+      const start = startEl ? String(startEl.value || '') : '';
+      const end = endEl ? String(endEl.value || '') : '';
+      if (!start || !end) { showToast('请选择开始日期和结束日期'); return; }
+      if (start > end) { showToast('结束日期不能早于开始日期'); return; }
+      closeVacationDialog('ok');
+    });
+    const vacNameInputEl = $('#vacNameInput');
+    if (vacNameInputEl) vacNameInputEl.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') { e.preventDefault(); if (vacationOkEl) vacationOkEl.click(); }
+    });
+
+    // 点击原生时间/日期输入框时主动弹出系统选择器（WebView2/Chromium 支持 showPicker）。
+    document.addEventListener('click', (e) => {
+      const picker = e.target.closest('input[type="time"], input[type="date"]');
+      if (!picker || picker.disabled || picker.readOnly) return;
+      if (typeof picker.showPicker === 'function') {
+        try { picker.showPicker(); } catch (_) {}
+      }
+    });
   }
 
   async function init() {

@@ -25,6 +25,54 @@ pub const SENSITIVE_KEYS: [&str; 8] = [
     "wecom_webhook",
 ];
 
+/// 首次缺少 config.yaml 或新增空白配置时使用的初始内容。
+/// 只包含具体 YAML 配置项，不包含注释、说明或模板标记。
+pub const DEFAULT_CONFIG_YAML: &str = r#"fmaa:
+  mode: disabled
+  login: quick
+  instance: "1"
+  auto_detect: true
+  address: ""
+  adb_path: ""
+  mumu_path: ""
+  launch_on_failure: true
+  restart_adb_server: true
+  restart_adb_process: false
+  minimize_emulator: false
+  shutdown_after: false
+user:
+  token: ""
+  cookie: ""
+  phone: ""
+  username: ""
+  password: ""
+checkin:
+  longitude: ""
+  latitude: ""
+  actual_location: ""
+  locations: []
+  jitter_radius_m: 200
+  location_jitter_m: ""
+  schedule:
+    window_start: "21:00"
+    window_end: "23:59"
+    times: ["21:35", "21:50"]
+    time_jitter_minutes: 0
+    max_wait_minutes: 12
+    tolerance_minutes: 5
+vacation:
+  enabled: false
+  notify: false
+  skip_ranges: []
+notify:
+  enabled: false
+  type: "none"
+  serverchan_key: ""
+  pushplus_token: ""
+  bark_url: ""
+  wecom_webhook: ""
+"#;
+
 #[derive(Debug, Clone)]
 pub struct ConfigError(pub String);
 
@@ -59,7 +107,9 @@ pub fn project_root() -> PathBuf {
         candidates.push(cwd);
     }
     for candidate in &candidates {
-        if candidate.join("desktop").is_dir() || candidate.join("config.example.yaml").is_file() {
+        if candidate.join("desktop").is_dir()
+            || (candidate.join("config.yaml").is_file() && candidate.join("bin").is_dir())
+        {
             return candidate.clone();
         }
     }
@@ -75,46 +125,33 @@ pub fn default_config_path(root: Option<&Path>) -> PathBuf {
         .join("config.yaml")
 }
 
-pub fn seed_config_if_missing(path: &Path, bundle_dir: Option<&Path>) -> bool {
+pub fn seed_config_if_missing(path: &Path, _bundle_dir: Option<&Path>) -> bool {
     if path.exists() {
         return false;
     }
-    let mut candidates: Vec<PathBuf> = Vec::new();
-    if let Some(dir) = bundle_dir {
-        candidates.push(dir.join("config.example.yaml"));
-    }
-    if let Some(parent) = path.parent() {
-        candidates.push(parent.join("config.example.yaml"));
-    }
-    for candidate in candidates {
-        if !candidate.is_file() {
-            continue;
+    let result = (|| -> std::io::Result<()> {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
         }
-        let result = (|| -> std::io::Result<()> {
-            if let Some(parent) = path.parent() {
-                fs::create_dir_all(parent)?;
-            }
+        let temporary = path.with_file_name(format!(
+            "{}.seed",
+            path.file_name().and_then(|n| n.to_str()).unwrap_or("config.yaml")
+        ));
+        fs::write(&temporary, DEFAULT_CONFIG_YAML)?;
+        fs::rename(&temporary, path)?;
+        Ok(())
+    })();
+    match result {
+        Ok(_) => true,
+        Err(_) => {
             let temporary = path.with_file_name(format!(
                 "{}.seed",
                 path.file_name().and_then(|n| n.to_str()).unwrap_or("config.yaml")
             ));
-            fs::copy(&candidate, &temporary)?;
-            fs::rename(&temporary, path)?;
-            Ok(())
-        })();
-        match result {
-            Ok(_) => return true,
-            Err(_) => {
-                let temporary = path.with_file_name(format!(
-                    "{}.seed",
-                    path.file_name().and_then(|n| n.to_str()).unwrap_or("config.yaml")
-                ));
-                let _ = fs::remove_file(temporary);
-                return false;
-            }
+            let _ = fs::remove_file(temporary);
+            false
         }
     }
-    false
 }
 
 pub fn read_config(path: &Path) -> Result<(Value, String), ConfigError> {

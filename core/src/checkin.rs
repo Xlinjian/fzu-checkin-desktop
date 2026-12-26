@@ -398,7 +398,7 @@ fn location_from_pool(
         let where_ = format!("checkin.locations[{index}]");
         if !item.is_mapping() {
             return Err(CheckinError::Location(format!(
-                "checkin 未配置有效坐标：{where_} 不是键值对。请照 config.example.yaml 里 checkin.locations 的示例，在 config.yaml 中写成 - longitude / latitude / actual_location / weight 这样的子项。"
+                "checkin 未配置有效坐标：{where_} 不是键值对。请在 config.yaml 的 checkin.locations 中写成 - longitude / latitude / actual_location / weight 这样的子项。"
             )));
         }
         candidates.push(Candidate {

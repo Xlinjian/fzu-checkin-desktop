@@ -52,6 +52,10 @@ DEVICE_FILE_NAME = "login-device.json"
 
 def _device_store_path() -> Path:
     """设备标识保存位置：项目目录内的 data/login-device.json。"""
+    data_dir = os.environ.get("FZU_DATA_DIR", "").strip()
+    if data_dir:
+        # 多配置：每个配置独立的设备数据目录，由桌面端 / CLI 传入。
+        return Path(data_dir) / DEVICE_FILE_NAME
     root = os.environ.get("FZU_PROJECT_ROOT", "").strip()
     if not root:
         cfg = os.environ.get("FZU_CONFIG_PATH", "").strip()

@@ -48,6 +48,7 @@ struct RunManager {
     running: bool,
     state: String,
     mode: String,
+    profile_id: String,
     last_exit: Option<i32>,
     lines: Vec<LogLine>,
     rev: u64,
@@ -62,6 +63,7 @@ fn run_manager() -> &'static Mutex<RunManager> {
             running: false,
             state: "任务空闲".into(),
             mode: String::new(),
+            profile_id: String::new(),
             last_exit: None,
             lines: Vec::new(),
             rev: 0,
@@ -373,6 +375,253 @@ fn find_project_root() -> PathBuf {
     std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
 }
 
+/// 首次启动且缺少 config.yaml 时写入内置的无注释默认配置，不再依赖模板文件。
+fn ensure_default_config(root: &Path) {
+    let path = root.join("config.yaml");
+    if !path.exists() && cli_path(root).is_file() {
+        let _ = fs::write(path, DEFAULT_PROFILE_CONFIG_YAML);
+    }
+}
+
+// ───────────────────────── 多配置档案（v2.7.0） ─────────────────────────
+// 配置列表与每配置状态保存在 .fzu-desktop-settings.json：
+//   profiles: [{id,name,last_checkin,auto_done,scheduled_tasks,shutdown_after_checkin}, ...]
+//   active_profile: 当前在界面选中的配置 id
+// 顶层同名字段始终镜像默认配置（兼容旧版本与旧任务）。默认配置仍用根目录 config.yaml；
+// 新增配置使用独立目录 configs\<id>\（config.yaml、backups、logs、data）。
+
+const DEFAULT_PROFILE_ID: &str = "default";
+
+// 新配置的初始内容：只有具体 YAML 配置项，不含注释、说明或模板标记。
+const DEFAULT_PROFILE_CONFIG_YAML: &str = r#"fmaa:
+  mode: disabled
+  login: quick
+  instance: "1"
+  auto_detect: true
+  address: ""
+  adb_path: ""
+  mumu_path: ""
+  launch_on_failure: true
+  restart_adb_server: true
+  restart_adb_process: false
+  minimize_emulator: false
+  shutdown_after: false
+user:
+  token: ""
+  cookie: ""
+  phone: ""
+  username: ""
+  password: ""
+checkin:
+  longitude: ""
+  latitude: ""
+  actual_location: ""
+  locations: []
+  jitter_radius_m: 200
+  location_jitter_m: ""
+  schedule:
+    window_start: "21:00"
+    window_end: "23:59"
+    times: ["21:35", "21:50"]
+    time_jitter_minutes: 0
+    max_wait_minutes: 12
+    tolerance_minutes: 5
+vacation:
+  enabled: false
+  notify: false
+  skip_ranges: []
+notify:
+  enabled: false
+  type: "none"
+  serverchan_key: ""
+  pushplus_token: ""
+  bark_url: ""
+  wecom_webhook: ""
+"#;
+
+fn settings_file(root: &Path) -> PathBuf {
+    root.join(".fzu-desktop-settings.json")
+}
+
+fn read_settings_json(root: &Path) -> Value {
+    fs::read_to_string(settings_file(root))
+        .ok()
+        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+        .unwrap_or_else(|| json!({}))
+}
+
+fn write_settings_json(root: &Path, settings: &Value) -> Result<(), String> {
+    let text = serde_json::to_string_pretty(settings).map_err(|e| e.to_string())?;
+    fs::write(settings_file(root), format!("{text}\n")).map_err(|e| e.to_string())
+}
+
+fn valid_profile_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 32
+        && id.chars().next().map(|c| c.is_ascii_alphanumeric()).unwrap_or(false)
+        && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+}
+
+fn default_profile_from_legacy(settings: &Value) -> Value {
+    json!({
+        "id": DEFAULT_PROFILE_ID,
+        "name": "默认配置",
+        "last_checkin": settings.get("last_checkin").cloned().unwrap_or_else(|| json!({})),
+        "auto_done": settings.get("auto_done").cloned().unwrap_or_else(|| json!([])),
+        "scheduled_tasks": settings.get("scheduled_tasks").cloned().unwrap_or_else(|| json!([])),
+        "shutdown_after_checkin": settings.get("shutdown_after_checkin").and_then(Value::as_bool).unwrap_or(false),
+    })
+}
+
+fn normalize_settings_json(settings: &mut Value) {
+    if !settings.is_object() {
+        *settings = json!({});
+    }
+    let mut profiles: Vec<Value> = settings
+        .get("profiles")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|item| {
+                    let obj = item.as_object()?;
+                    let id = obj.get("id")?.as_str()?.trim().to_string();
+                    if !valid_profile_id(&id) {
+                        return None;
+                    }
+                    let mut name: String = obj
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .trim()
+                        .chars()
+                        .take(30)
+                        .collect();
+                    if name.is_empty() {
+                        name = if id == DEFAULT_PROFILE_ID { "默认配置".into() } else { "配置".into() };
+                    }
+                    Some(json!({
+                        "id": id,
+                        "name": name,
+                        "last_checkin": obj.get("last_checkin").cloned().unwrap_or_else(|| json!({})),
+                        "auto_done": obj.get("auto_done").cloned().unwrap_or_else(|| json!([])),
+                        "scheduled_tasks": obj.get("scheduled_tasks").cloned().unwrap_or_else(|| json!([])),
+                        "shutdown_after_checkin": obj.get("shutdown_after_checkin").and_then(Value::as_bool).unwrap_or(false),
+                    }))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut seen: Vec<String> = Vec::new();
+    profiles.retain(|profile| {
+        let id = profile.get("id").and_then(Value::as_str).unwrap_or("").to_string();
+        if seen.contains(&id) { false } else { seen.push(id); true }
+    });
+    if !profiles.iter().any(|p| p.get("id").and_then(Value::as_str) == Some(DEFAULT_PROFILE_ID)) {
+        profiles.insert(0, default_profile_from_legacy(settings));
+    }
+    if let Some(default) = profiles.iter().find(|p| p.get("id").and_then(Value::as_str) == Some(DEFAULT_PROFILE_ID)) {
+        for key in ["last_checkin", "auto_done", "scheduled_tasks", "shutdown_after_checkin"] {
+            if let Some(v) = default.get(key) {
+                settings[key] = v.clone();
+            }
+        }
+    }
+    let requested = settings.get("active_profile").and_then(Value::as_str).unwrap_or("").to_string();
+    let active_ok = profiles.iter().any(|p| p.get("id").and_then(Value::as_str) == Some(requested.as_str()));
+    let fallback = profiles.first().and_then(|p| p.get("id")).and_then(Value::as_str).unwrap_or(DEFAULT_PROFILE_ID).to_string();
+    settings["profiles"] = Value::Array(profiles);
+    settings["active_profile"] = json!(if active_ok { requested } else { fallback });
+}
+
+fn active_profile_id(settings: &Value) -> String {
+    settings.get("active_profile").and_then(Value::as_str).unwrap_or(DEFAULT_PROFILE_ID).to_string()
+}
+
+fn is_first_profile(settings: &Value, id: &str) -> bool {
+    settings
+        .get("profiles")
+        .and_then(Value::as_array)
+        .and_then(|items| items.first())
+        .and_then(|p| p.get("id"))
+        .and_then(Value::as_str)
+        == Some(id)
+}
+
+fn profile_briefs(settings: &Value) -> Vec<Value> {
+    settings
+        .get("profiles")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|p| {
+                    Some(json!({
+                        "id": p.get("id")?.as_str()?,
+                        "name": p.get("name")?.as_str()?,
+                    }))
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn profile_dir(root: &Path, id: &str) -> PathBuf {
+    if id == DEFAULT_PROFILE_ID {
+        root.to_path_buf()
+    } else {
+        root.join("configs").join(id)
+    }
+}
+
+fn profile_config_path(root: &Path, id: &str) -> PathBuf {
+    profile_dir(root, id).join("config.yaml")
+}
+
+fn profile_logs_dir(root: &Path, id: &str) -> PathBuf {
+    profile_dir(root, id).join("logs")
+}
+
+fn profile_backups_dir(root: &Path, id: &str) -> PathBuf {
+    profile_dir(root, id).join("backups")
+}
+
+/// 把当前选中配置的状态覆盖到顶层字段，供旧前端字段（settings.last_checkin 等）读取。
+fn settings_view(raw: &Value) -> Value {
+    let mut view = raw.clone();
+    let active = active_profile_id(raw);
+    if let Some(entry) = raw
+        .get("profiles")
+        .and_then(Value::as_array)
+        .and_then(|items| items.iter().find(|p| p.get("id").and_then(Value::as_str) == Some(active.as_str())))
+    {
+        for key in ["last_checkin", "auto_done", "scheduled_tasks", "shutdown_after_checkin"] {
+            if let Some(value) = entry.get(key) {
+                view[key] = value.clone();
+            }
+        }
+    }
+    view
+}
+
+fn profile_response(settings: &Value) -> Value {
+    let active = active_profile_id(settings);
+    json!({
+        "ok": true,
+        "profiles": profile_briefs(settings),
+        "active_profile": active,
+        "fmaa_allowed": is_first_profile(settings, &active),
+        "settings": settings_view(settings),
+    })
+}
+
+fn active_profile_from_disk(root: &Path) -> (String, bool) {
+    let mut settings = read_settings_json(root);
+    normalize_settings_json(&mut settings);
+    let active = active_profile_id(&settings);
+    (active.clone(), is_first_profile(&settings, &active))
+}
+
 fn modified_secs(meta: &fs::Metadata) -> u64 {
     meta.modified()
         .ok()
@@ -381,8 +630,7 @@ fn modified_secs(meta: &fs::Metadata) -> u64 {
         .unwrap_or(0)
 }
 
-fn list_logs(root: &Path) -> Vec<Value> {
-    let dir = root.join("logs");
+fn list_logs(dir: &Path) -> Vec<Value> {
     let mut out: Vec<(u64, String, u64)> = Vec::new();
     if let Ok(entries) = fs::read_dir(&dir) {
         for entry in entries.flatten() {
@@ -556,17 +804,17 @@ struct BackupInfo {
     existed: bool,
 }
 
-fn write_with_backup(root: &Path, payload: &str) -> Result<BackupInfo, String> {
-    let path = root.join("config.yaml");
+fn write_with_backup(root: &Path, profile_id: &str, payload: &str) -> Result<BackupInfo, String> {
+    let path = profile_config_path(root, profile_id);
     let original_bytes = fs::read(&path).map_err(|e| format!("读取旧配置失败：{e}"))?;
-    let backup_path = root.join("backups").join("config.previous.yaml");
+    let backup_path = profile_backups_dir(root, profile_id).join("config.previous.yaml");
     if let Some(parent) = backup_path.parent() {
         fs::create_dir_all(parent).map_err(|e| format!("创建备份目录失败：{e}"))?;
     }
     let existed = backup_path.is_file();
     let backup_bytes = fs::read(&backup_path).unwrap_or_default();
     fs::copy(&path, &backup_path).map_err(|e| format!("写入配置备份失败：{e}"))?;
-    let temp = root.join("config.yaml.tmp");
+    let temp = path.with_file_name("config.yaml.tmp");
     let result = (|| -> std::io::Result<()> {
         use std::io::Write;
         let mut f = fs::OpenOptions::new().create(true).truncate(true).write(true).open(&temp)?;
@@ -596,7 +844,13 @@ fn rollback(_root: &Path, backup: &BackupInfo) {
 #[tauri::command(async)]
 fn get_state() -> Value {
     let root = find_project_root();
-    let cfg_path = root.join("config.yaml");
+    ensure_default_config(&root);
+    let mut settings_raw = read_settings_json(&root);
+    normalize_settings_json(&mut settings_raw);
+    let active_id = active_profile_id(&settings_raw);
+    let fmaa_allowed = is_first_profile(&settings_raw, &active_id);
+    let settings = settings_view(&settings_raw);
+    let cfg_path = profile_config_path(&root, &active_id);
     let mut config = json!({});
     let mut config_error = String::new();
     let mut config_yaml = String::new();
@@ -610,11 +864,6 @@ fn get_state() -> Value {
         }
         Err(e) => config_error = format!("无法读取 config.yaml：{e}"),
     }
-
-    let settings = fs::read_to_string(root.join(".fzu-desktop-settings.json"))
-        .ok()
-        .and_then(|t| serde_json::from_str::<Value>(&t).ok())
-        .unwrap_or_else(|| json!({}));
 
     let cli = cli_path(&root);
     let cli_version = if cli.is_file() {
@@ -630,29 +879,33 @@ fn get_state() -> Value {
         "config_yaml": config_yaml,
         "config_error": config_error,
         "settings": settings,
+        "profiles": profile_briefs(&settings_raw),
+        "active_profile": active_id,
+        "profile_id": active_id,
+        "fmaa_allowed": fmaa_allowed,
         "desktop_version": read_desktop_version(&root),
         "project_version": read_project_version(&root),
         "cli_version": cli_version,
         "cli_present": cli.is_file(),
         "engine_present": root.join("fzu-auto-checkin-main").join("src").is_dir(),
         "local_src_present": root.join("local-src").join("main.py").is_file(),
-        "log_files": list_logs(&root),
+        "log_files": list_logs(&profile_logs_dir(&root, &active_id)),
     })
 }
 
-fn persist_edited_config(root: &Path, original_text: &str, edited: &Value) -> Value {
-    let cfg_path = root.join("config.yaml");
+fn persist_edited_config(root: &Path, profile_id: &str, original_text: &str, edited: &Value) -> Value {
+    let cfg_path = profile_config_path(root, profile_id);
     let payload = dump_config(edited);
     if payload == original_text {
-        return json!({"ok": true, "saved": false, "message": "配置未变化"});
+        return json!({"ok": true, "saved": false, "message": "配置未变化", "config_yaml": payload});
     }
-    let backup = match write_with_backup(&root, &payload) {
+    let backup = match write_with_backup(&root, profile_id, &payload) {
         Ok(b) => b,
         Err(e) => return json!({"ok": false, "message": e}),
     };
-        let cli = cli_path(&root);
+    let cli = cli_path(&root);
     if cli.is_file() {
-        if let Ok((code, output)) = run_hidden(&cli, &["--validate-config"], &root) {
+        if let Ok((code, output)) = run_hidden(&cli, &["--profile", profile_id, "--validate-config"], &root) {
             if code != 0 {
                 let _ = fs::write(&cfg_path, &original_text);
                 rollback(&root, &backup);
@@ -660,13 +913,14 @@ fn persist_edited_config(root: &Path, original_text: &str, edited: &Value) -> Va
             }
         }
     }
-    json!({"ok": true, "saved": true, "message": "配置已保存并生成备份", "backup": "backups/config.previous.yaml"})
+    json!({"ok": true, "saved": true, "message": "配置已保存并生成备份", "backup": "backups/config.previous.yaml", "config_yaml": payload})
 }
 
 #[tauri::command(async)]
 fn save_config_yaml(raw_text: String, masked: bool) -> Value {
     let root = find_project_root();
-    let cfg_path = root.join("config.yaml");
+    let (profile_id, _) = active_profile_from_disk(&root);
+    let cfg_path = profile_config_path(&root, &profile_id);
     let original_text = match fs::read_to_string(&cfg_path) {
         Ok(t) => t,
         Err(e) => return json!({"ok": false, "message": format!("读取旧配置失败：{e}")}),
@@ -685,13 +939,17 @@ fn save_config_yaml(raw_text: String, masked: bool) -> Value {
     if masked {
         restore_masked_values(&original, &mut edited);
     }
-    persist_edited_config(&root, &original_text, &edited)
+    persist_edited_config(&root, &profile_id, &original_text, &edited)
 }
 
 #[tauri::command(async)]
 fn save_fmaa(draft: Value) -> Value {
     let root = find_project_root();
-    let cfg_path = root.join("config.yaml");
+    let (profile_id, fmaa_allowed) = active_profile_from_disk(&root);
+    if !fmaa_allowed {
+        return json!({"ok": false, "message": "仅排序第一的配置可以使用 FMAA；本配置的 FMAA 设置已保留但处于禁用状态。"});
+    }
+    let cfg_path = profile_config_path(&root, &profile_id);
     let original_text = match fs::read_to_string(&cfg_path) {
         Ok(t) => t,
         Err(e) => return json!({"ok": false, "message": format!("读取旧配置失败：{e}")}),
@@ -710,26 +968,35 @@ fn save_fmaa(draft: Value) -> Value {
             set_path(&mut edited, &format!("fmaa.{key}"), Value::Bool(v));
         }
     }
-    persist_edited_config(&root, &original_text, &edited)
+    persist_edited_config(&root, &profile_id, &original_text, &edited)
 }
 
 #[tauri::command(async)]
 fn save_preferences(app: tauri::AppHandle, patch: Value) -> Value {
     let root = find_project_root();
-    let path = root.join(".fzu-desktop-settings.json");
-    let mut settings = fs::read_to_string(&path)
-        .ok()
-        .and_then(|t| serde_json::from_str::<Value>(&t).ok())
-        .unwrap_or_else(|| json!({}));
+    let mut settings = read_settings_json(&root);
+    normalize_settings_json(&mut settings);
     let allowed = [
         "silent_start", "minimize_to_tray", "confirm_exit", "tray_notifications", "autostart",
         "autostart_time_limit", "check_updates_on_start", "startup_page", "quit_after_checkin",
-        "shutdown_after_checkin", "window_opacity", "theme",
+        "window_opacity", "theme",
     ];
     if let Some(obj) = patch.as_object() {
         for (k, v) in obj {
             if allowed.contains(&k.as_str()) {
                 settings[k] = v.clone();
+            }
+        }
+    }
+    // 签到成功后关机是每配置设置：写入当前选中的配置，而不是全局。
+    if let Some(enabled) = patch.get("shutdown_after_checkin").and_then(Value::as_bool) {
+        let active = active_profile_id(&settings);
+        if let Some(items) = settings.get_mut("profiles").and_then(Value::as_array_mut) {
+            if let Some(entry) = items
+                .iter_mut()
+                .find(|p| p.get("id").and_then(Value::as_str) == Some(active.as_str()))
+            {
+                entry["shutdown_after_checkin"] = json!(enabled);
             }
         }
     }
@@ -750,14 +1017,14 @@ fn save_preferences(app: tauri::AppHandle, patch: Value) -> Value {
             });
         }
     }
-    let text = serde_json::to_string_pretty(&settings).unwrap_or_else(|_| "{}".into());
-    if let Err(e) = fs::write(&path, format!("{text}\n")) {
+    normalize_settings_json(&mut settings);
+    if let Err(e) = write_settings_json(&root, &settings) {
         return json!({"ok": false, "message": format!("保存偏好失败：{e}")});
     }
     if let Some(opacity) = patch.get("window_opacity").and_then(Value::as_f64) {
         apply_window_opacity(&app, opacity);
     }
-    json!({"ok": true, "settings": settings})
+    json!({"ok": true, "settings": settings_view(&settings)})
 }
 
 #[tauri::command(async)]
@@ -778,7 +1045,8 @@ fn start_token_login() -> Value {
     mgr.message = "正在登录…".into();
     mgr.lines.clear();
     let mut cmd = Command::new(&cli);
-    cmd.arg("--sms-login").current_dir(&root).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    let (profile_id, _) = active_profile_from_disk(&root);
+    cmd.arg("--profile").arg(&profile_id).arg("--sms-login").current_dir(&root).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -893,7 +1161,8 @@ fn fetch_calendar() -> Value {
 #[tauri::command(async)]
 fn apply_calendar_ranges(ranges: Value) -> Value {
     let root = find_project_root();
-    let cfg_path = root.join("config.yaml");
+    let (profile_id, _) = active_profile_from_disk(&root);
+    let cfg_path = profile_config_path(&root, &profile_id);
     let original_text = match fs::read_to_string(&cfg_path) {
         Ok(t) => t,
         Err(e) => return json!({"ok": false, "message": format!("读取旧配置失败：{e}")}),
@@ -924,12 +1193,17 @@ fn apply_calendar_ranges(ranges: Value) -> Value {
         return json!({"ok": false, "message": "没有可添加的校历假期"});
     }
     set_path(&mut edited, "vacation.skip_ranges", Value::Array(merged));
-    persist_edited_config(&root, &original_text, &edited)
+    persist_edited_config(&root, &profile_id, &original_text, &edited)
 }
 
 #[tauri::command(async)]
 fn fmaa_test() -> Value {
-    run_cli_command(&["--fmaa-probe"])
+    let root = find_project_root();
+    let (profile_id, fmaa_allowed) = active_profile_from_disk(&root);
+    if !fmaa_allowed {
+        return json!({"ok": false, "code": -1, "output": "仅排序第一的配置可以使用 FMAA。"});
+    }
+    run_cli_profile(&root, &profile_id, &["--fmaa-probe"])
 }
 
 #[tauri::command(async)]
@@ -948,6 +1222,7 @@ fn start_checkin(mode: String) -> Value {
     if mgr.running {
         return json!({"ok": false, "message": "已有一个签到任务正在运行，请等待完成或先停止。"});
     }
+    let (profile_id, _) = active_profile_from_disk(&root);
     let (label, force, preview) = match mode.as_str() {
         "now" => ("正在签到", true, false),
         "preview" => ("正在预演", false, true),
@@ -956,11 +1231,14 @@ fn start_checkin(mode: String) -> Value {
     mgr.running = true;
     mgr.state = label.to_string();
     mgr.mode = mode.clone();
+    mgr.profile_id = profile_id.clone();
     mgr.last_exit = None;
     mgr.lines.clear();
     mgr.rev = mgr.rev.wrapping_add(1);
     let mut cmd = Command::new(&cli);
-    cmd.arg("--engine-main").arg(root.join("config.yaml")).current_dir(&root)
+    cmd.arg("--profile").arg(&profile_id)
+        .arg("--engine-main").arg(profile_config_path(&root, &profile_id))
+        .current_dir(&root)
         .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
     if force { cmd.env("CHECKIN_FORCE", "1"); } else { cmd.env_remove("CHECKIN_FORCE"); }
     cmd.env_remove("CHECKIN_AUTO");
@@ -1024,29 +1302,32 @@ fn checkin_output_indicates_success(lines: &[LogLine]) -> bool {
 /// 桌面端「立即签到 / 按计划运行」成功后，把今日成功记录写回本机偏好。
 /// 这样当天后续的 Windows 计划任务与 `--silent` 调度会看到「今日已成功」而直接跳过，
 /// 不会在第一次签到成功之后又于下一个计划时刻重复签到。预演签到不记录。
-fn record_gui_checkin_success(mode: &str, exit_code: Option<i32>, lines: &[LogLine]) {
+fn record_gui_checkin_success(profile_id: &str, mode: &str, exit_code: Option<i32>, lines: &[LogLine]) {
     if mode == "preview" || exit_code != Some(0) || !checkin_output_indicates_success(lines) {
         return;
     }
     let root = find_project_root();
-    let path = root.join(".fzu-desktop-settings.json");
-    let Ok(raw) = fs::read_to_string(&path) else { return; };
-    let Ok(mut value) = serde_json::from_str::<Value>(&raw) else { return; };
+    let mut value = read_settings_json(&root);
+    normalize_settings_json(&mut value);
     let now = chrono::Local::now();
-    value["last_checkin"] = json!({
+    let record = json!({
         "date": now.format("%Y-%m-%d").to_string(),
         "time": now.format("%H:%M").to_string(),
         "status": "success",
     });
-    if let Ok(text) = serde_json::to_string_pretty(&value) {
-        let _ = fs::write(&path, format!("{text}\n"));
+    if let Some(items) = value.get_mut("profiles").and_then(Value::as_array_mut) {
+        if let Some(entry) = items.iter_mut().find(|p| p.get("id").and_then(Value::as_str) == Some(profile_id)) {
+            entry["last_checkin"] = record;
+        }
     }
+    normalize_settings_json(&mut value);
+    let _ = write_settings_json(&root, &value);
 }
 
 #[tauri::command(async)]
 fn get_run_state(since_rev: Option<u64>) -> Value {
     let mut finished: Vec<JoinHandle<()>> = Vec::new();
-    let mut finished_run: Option<(String, Option<i32>)> = None;
+    let mut finished_run: Option<(String, String, Option<i32>)> = None;
     {
         let mut mgr = run_manager().lock().unwrap();
         if mgr.running {
@@ -1068,23 +1349,24 @@ fn get_run_state(since_rev: Option<u64>) -> Value {
                 });
                 mgr.rev = mgr.rev.wrapping_add(1);
                 finished = std::mem::take(&mut mgr.readers);
-                finished_run = Some((mgr.mode.clone(), mgr.last_exit));
+                finished_run = Some((mgr.profile_id.clone(), mgr.mode.clone(), mgr.last_exit));
             }
         }
     }
     if !finished.is_empty() {
         for h in finished { let _ = h.join(); }
     }
-    if let Some((mode, code)) = finished_run.as_ref() {
+    if let Some((profile_id, mode, code)) = finished_run.as_ref() {
         // 读取线程可能稍后才把最后几行（含「签到成功」）放入日志，必须 join 之后再判定。
         let lines = run_manager().lock().unwrap().lines.clone();
-        record_gui_checkin_success(mode, *code, &lines);
+        record_gui_checkin_success(profile_id, mode, *code, &lines);
     }
     let mgr = run_manager().lock().unwrap();
     let mut payload = json!({
         "running": mgr.running,
         "state": mgr.state,
         "mode": mgr.mode,
+        "profile_id": mgr.profile_id,
         "last_exit": mgr.last_exit,
         "rev": mgr.rev,
     });
@@ -1107,11 +1389,33 @@ fn run_cli_command(args: &[&str]) -> Value {
     }
 }
 
-#[tauri::command(async)]
-fn install_tasks() -> Value { run_cli_command(&["--install-tasks"]) }
+fn run_cli_profile(root: &Path, profile_id: &str, args: &[&str]) -> Value {
+    let cli = cli_path(root);
+    if !cli.is_file() {
+        return json!({"ok": false, "code": -1, "output": "未找到 fzu-checkin.exe"});
+    }
+    let mut full: Vec<String> = vec!["--profile".into(), profile_id.into()];
+    full.extend(args.iter().map(|s| s.to_string()));
+    let refs: Vec<&str> = full.iter().map(String::as_str).collect();
+    match run_hidden(&cli, &refs, root) {
+        Ok((code, output)) => json!({"ok": code == 0, "code": code, "output": output}),
+        Err(e) => json!({"ok": false, "code": -1, "output": format!("启动 CLI 失败：{e}")}),
+    }
+}
 
 #[tauri::command(async)]
-fn remove_tasks() -> Value { run_cli_command(&["--remove-tasks"]) }
+fn install_tasks() -> Value {
+    let root = find_project_root();
+    let (profile_id, _) = active_profile_from_disk(&root);
+    run_cli_profile(&root, &profile_id, &["--install-tasks"])
+}
+
+#[tauri::command(async)]
+fn remove_tasks() -> Value {
+    let root = find_project_root();
+    let (profile_id, _) = active_profile_from_disk(&root);
+    run_cli_profile(&root, &profile_id, &["--remove-tasks"])
+}
 
 #[tauri::command(async)]
 fn check_updates() -> Value { run_cli_command(&["--check-updates"]) }
@@ -1174,7 +1478,8 @@ fn json_number(v: &Value) -> Option<Value> {
 #[tauri::command(async)]
 fn save_config_form(form: Value) -> Value {
     let root = find_project_root();
-    let cfg_path = root.join("config.yaml");
+    let (profile_id, _) = active_profile_from_disk(&root);
+    let cfg_path = profile_config_path(&root, &profile_id);
     let original_text = match fs::read_to_string(&cfg_path) {
         Ok(t) => t,
         Err(e) => return json!({"ok": false, "message": format!("读取旧配置失败：{e}")}),
@@ -1253,18 +1558,19 @@ fn save_config_form(form: Value) -> Value {
     if let Some(b) = form.get("notify").and_then(|n| n.get("enabled")).and_then(Value::as_bool) {
         set_path(&mut edited, "notify.enabled", Value::Bool(b));
     }
-    persist_edited_config(&root, &original_text, &edited)
+    persist_edited_config(&root, &profile_id, &original_text, &edited)
 }
 
 #[tauri::command(async)]
 fn restore_config_backup() -> Value {
     let root = find_project_root();
-    let path = root.join("config.yaml");
-    let backup = root.join("backups").join("config.previous.yaml");
+    let (profile_id, _) = active_profile_from_disk(&root);
+    let path = profile_config_path(&root, &profile_id);
+    let backup = profile_backups_dir(&root, &profile_id).join("config.previous.yaml");
     if !backup.is_file() {
         return json!({"ok": false, "message": "没有可回退的配置备份。"});
     }
-    let temp = root.join("config.yaml.restore");
+    let temp = path.with_file_name("config.yaml.restore");
     match fs::copy(&backup, &temp).and_then(|_| fs::rename(&temp, &path)) {
         Ok(_) => json!({"ok": true, "message": "已恢复上一份配置备份"}),
         Err(e) => {
@@ -1277,7 +1583,8 @@ fn restore_config_backup() -> Value {
 #[tauri::command(async)]
 fn clear_logs() -> Value {
     let root = find_project_root();
-    let dir = root.join("logs");
+    let (profile_id, _) = active_profile_from_disk(&root);
+    let dir = profile_logs_dir(&root, &profile_id);
     let mut removed = 0usize;
     let mut errors: Vec<String> = Vec::new();
     if let Ok(entries) = fs::read_dir(&dir) {
@@ -1305,6 +1612,7 @@ fn clear_logs() -> Value {
 #[tauri::command(async)]
 fn read_log(name: String) -> Value {
     let root = find_project_root();
+    let (profile_id, _) = active_profile_from_disk(&root);
     let safe_name = Path::new(&name)
         .file_name()
         .and_then(|n| n.to_str())
@@ -1313,7 +1621,7 @@ fn read_log(name: String) -> Value {
     if !safe_name {
         return json!({"ok": false, "error": "非法日志文件名"});
     }
-    let path = root.join("logs").join(&name);
+    let path = profile_logs_dir(&root, &profile_id).join(&name);
     match fs::read_to_string(&path) {
         Ok(content) => json!({"ok": true, "name": name, "content": content}),
         Err(e) => json!({"ok": false, "error": format!("读取日志失败：{e}")}),
@@ -1323,14 +1631,275 @@ fn read_log(name: String) -> Value {
 #[tauri::command(async)]
 fn run_validate() -> Value {
     let root = find_project_root();
-    let cli = cli_path(&root);
-    if !cli.is_file() {
-        return json!({"ok": false, "code": -1, "output": "未找到 fzu-checkin.exe"});
+    let (profile_id, _) = active_profile_from_disk(&root);
+    run_cli_profile(&root, &profile_id, &["--validate-config"])
+}
+
+// ───────────────────────── 配置档案管理命令 ─────────────────────────
+
+fn profile_id_exists(settings: &Value, id: &str) -> bool {
+    settings
+        .get("profiles")
+        .and_then(Value::as_array)
+        .map(|items| items.iter().any(|p| p.get("id").and_then(Value::as_str) == Some(id)))
+        .unwrap_or(false)
+}
+
+fn next_profile_id(settings: &Value) -> String {
+    for n in 2..10_000u32 {
+        let candidate = format!("p{n}");
+        if !profile_id_exists(settings, &candidate) {
+            return candidate;
+        }
     }
-    match run_hidden(&cli, &["--validate-config"], &root) {
-        Ok((code, output)) => json!({"ok": code == 0, "code": code, "output": output}),
-        Err(e) => json!({"ok": false, "code": -1, "output": format!("启动 CLI 失败：{e}")}),
+    let nanos = std::time::SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    format!("p{nanos}")
+}
+
+fn profile_names(settings: &Value) -> Vec<String> {
+    settings
+        .get("profiles")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|p| p.get("name").and_then(Value::as_str).map(ToString::to_string))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn next_profile_name(settings: &Value) -> String {
+    let names = profile_names(settings);
+    for n in 2..10_000u32 {
+        let candidate = format!("配置 {n}");
+        if !names.iter().any(|name| name == &candidate) {
+            return candidate;
+        }
     }
+    "新配置".into()
+}
+
+fn unique_profile_name(settings: &Value, base: &str) -> String {
+    let names = profile_names(settings);
+    let base: String = base.trim().chars().take(25).collect();
+    for n in 1..10_000u32 {
+        let candidate = if n == 1 { base.clone() } else { format!("{base} {n}") };
+        if !names.iter().any(|name| name == &candidate) {
+            return candidate;
+        }
+    }
+    base
+}
+
+fn load_normalized_settings(root: &Path) -> Value {
+    let mut settings = read_settings_json(root);
+    normalize_settings_json(&mut settings);
+    settings
+}
+
+#[tauri::command(async)]
+fn profile_switch(profile_id: String) -> Value {
+    let root = find_project_root();
+    let mut settings = load_normalized_settings(&root);
+    if !profile_id_exists(&settings, &profile_id) {
+        return json!({"ok": false, "message": "找不到该配置"});
+    }
+    if run_manager().lock().map(|m| m.running).unwrap_or(false) {
+        return json!({"ok": false, "message": "签到任务正在运行，完成或停止后才能切换配置。"});
+    }
+    settings["active_profile"] = json!(profile_id);
+    normalize_settings_json(&mut settings);
+    if let Err(e) = write_settings_json(&root, &settings) {
+        return json!({"ok": false, "message": format!("切换配置失败：{e}")});
+    }
+    profile_response(&settings)
+}
+
+#[tauri::command(async)]
+fn profile_create() -> Value {
+    let root = find_project_root();
+    let mut settings = load_normalized_settings(&root);
+    let new_id = next_profile_id(&settings);
+    let dir = profile_dir(&root, &new_id);
+    if let Err(e) = fs::create_dir_all(&dir) {
+        return json!({"ok": false, "message": format!("创建配置目录失败：{e}")});
+    }
+    if let Err(e) = fs::write(dir.join("config.yaml"), DEFAULT_PROFILE_CONFIG_YAML) {
+        let _ = fs::remove_dir_all(&dir);
+        return json!({"ok": false, "message": format!("写入新配置失败：{e}")});
+    }
+    let name = next_profile_name(&settings);
+    if let Some(items) = settings.get_mut("profiles").and_then(Value::as_array_mut) {
+        items.push(json!({
+            "id": new_id, "name": name,
+            "last_checkin": {}, "auto_done": [], "scheduled_tasks": [], "shutdown_after_checkin": false,
+        }));
+    }
+    settings["active_profile"] = json!(new_id);
+    normalize_settings_json(&mut settings);
+    if let Err(e) = write_settings_json(&root, &settings) {
+        return json!({"ok": false, "message": format!("保存配置列表失败：{e}")});
+    }
+    let mut resp = profile_response(&settings);
+    resp["created"] = json!(new_id);
+    resp
+}
+
+#[tauri::command(async)]
+fn profile_duplicate(profile_id: String) -> Value {
+    let root = find_project_root();
+    let settings = load_normalized_settings(&root);
+    let source_name = settings
+        .get("profiles")
+        .and_then(Value::as_array)
+        .and_then(|items| items.iter().find(|p| p.get("id").and_then(Value::as_str) == Some(profile_id.as_str())))
+        .and_then(|p| p.get("name"))
+        .and_then(Value::as_str)
+        .unwrap_or("配置")
+        .to_string();
+    let source_config = match fs::read(profile_config_path(&root, &profile_id)) {
+        Ok(bytes) => bytes,
+        Err(e) => return json!({"ok": false, "message": format!("读取原配置失败：{e}")}),
+    };
+    let new_id = next_profile_id(&settings);
+    let dir = profile_dir(&root, &new_id);
+    if let Err(e) = fs::create_dir_all(&dir) {
+        return json!({"ok": false, "message": format!("创建配置目录失败：{e}")});
+    }
+    if let Err(e) = fs::write(dir.join("config.yaml"), &source_config) {
+        let _ = fs::remove_dir_all(&dir);
+        return json!({"ok": false, "message": format!("写入副本配置失败：{e}")});
+    }
+    let base = format!("{} 副本", source_name.trim());
+    let name = unique_profile_name(&settings, &base);
+    let mut settings = settings;
+    if let Some(items) = settings.get_mut("profiles").and_then(Value::as_array_mut) {
+        items.push(json!({
+            "id": new_id, "name": name,
+            "last_checkin": {}, "auto_done": [], "scheduled_tasks": [], "shutdown_after_checkin": false,
+        }));
+    }
+    settings["active_profile"] = json!(new_id);
+    normalize_settings_json(&mut settings);
+    if let Err(e) = write_settings_json(&root, &settings) {
+        return json!({"ok": false, "message": format!("保存配置列表失败：{e}")});
+    }
+    let mut resp = profile_response(&settings);
+    resp["created"] = json!(new_id);
+    resp
+}
+
+#[tauri::command(async)]
+fn profile_rename(profile_id: String, name: String) -> Value {
+    let root = find_project_root();
+    let mut settings = load_normalized_settings(&root);
+    let trimmed: String = name.trim().chars().take(30).collect();
+    if trimmed.is_empty() {
+        return json!({"ok": false, "message": "配置名称不能为空"});
+    }
+    let duplicate = settings
+        .get("profiles")
+        .and_then(Value::as_array)
+        .map(|items| items.iter().any(|p| p.get("id").and_then(Value::as_str) != Some(profile_id.as_str()) && p.get("name").and_then(Value::as_str) == Some(trimmed.as_str())))
+        .unwrap_or(false);
+    if duplicate {
+        return json!({"ok": false, "message": "已存在同名配置，请换一个名称"});
+    }
+    let mut found = false;
+    if let Some(items) = settings.get_mut("profiles").and_then(Value::as_array_mut) {
+        if let Some(entry) = items.iter_mut().find(|p| p.get("id").and_then(Value::as_str) == Some(profile_id.as_str())) {
+            entry["name"] = json!(trimmed);
+            found = true;
+        }
+    }
+    if !found {
+        return json!({"ok": false, "message": "找不到该配置"});
+    }
+    normalize_settings_json(&mut settings);
+    if let Err(e) = write_settings_json(&root, &settings) {
+        return json!({"ok": false, "message": format!("重命名失败：{e}")});
+    }
+    profile_response(&settings)
+}
+
+#[tauri::command(async)]
+fn profile_delete(profile_id: String) -> Value {
+    if profile_id == DEFAULT_PROFILE_ID {
+        return json!({"ok": false, "message": "默认配置不能删除（可重命名或新建配置）。"});
+    }
+    let root = find_project_root();
+    let settings = load_normalized_settings(&root);
+    if !profile_id_exists(&settings, &profile_id) {
+        return json!({"ok": false, "message": "找不到该配置"});
+    }
+    if run_manager().lock().map(|m| m.running).unwrap_or(false) {
+        return json!({"ok": false, "message": "签到任务正在运行，完成或停止后才能删除配置。"});
+    }
+    // 1) 先移除该配置自己的 Windows 计划任务（失败则中止，避免遗留任务）。
+    let removed = run_cli_profile(&root, &profile_id, &["--remove-tasks"]);
+    if !removed.get("ok").and_then(Value::as_bool).unwrap_or(false) {
+        return json!({"ok": false, "message": format!("清理该配置的计划任务失败：{}", removed.get("output").and_then(Value::as_str).unwrap_or(""))});
+    }
+    // 2) 删除该配置独立目录（config.yaml / backups / logs / data 一并清理）。
+    let dir = profile_dir(&root, &profile_id);
+    if dir.exists() {
+        if let Err(e) = fs::remove_dir_all(&dir) {
+            return json!({"ok": false, "message": format!("删除配置目录失败：{e}")});
+        }
+    }
+    // 3) 从配置列表移除记录，必要时切换活动配置。
+    let mut settings = load_normalized_settings(&root);
+    if let Some(items) = settings.get_mut("profiles").and_then(Value::as_array_mut) {
+        items.retain(|p| p.get("id").and_then(Value::as_str) != Some(profile_id.as_str()));
+    }
+    if settings.get("active_profile").and_then(Value::as_str) == Some(profile_id.as_str()) {
+        let fallback = settings.get("profiles").and_then(Value::as_array).and_then(|a| a.first()).and_then(|p| p.get("id")).and_then(Value::as_str).unwrap_or(DEFAULT_PROFILE_ID).to_string();
+        settings["active_profile"] = json!(fallback);
+    }
+    normalize_settings_json(&mut settings);
+    if let Err(e) = write_settings_json(&root, &settings) {
+        return json!({"ok": false, "message": format!("保存配置列表失败：{e}")});
+    }
+    let mut resp = profile_response(&settings);
+    resp["deleted"] = json!(profile_id);
+    resp
+}
+
+#[tauri::command(async)]
+fn profile_reorder(order: Vec<String>) -> Value {
+    let root = find_project_root();
+    let mut settings = load_normalized_settings(&root);
+    let existing: Vec<Value> = settings
+        .get("profiles")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let mut ids: Vec<String> = existing
+        .iter()
+        .filter_map(|p| p.get("id").and_then(Value::as_str).map(ToString::to_string))
+        .collect();
+    let mut wanted = order.clone();
+    ids.sort();
+    wanted.sort();
+    if ids != wanted {
+        return json!({"ok": false, "message": "排序列表与现有配置不一致"});
+    }
+    let mut next_profiles: Vec<Value> = Vec::new();
+    for id in &order {
+        if let Some(entry) = existing.iter().find(|p| p.get("id").and_then(Value::as_str) == Some(id.as_str())) {
+            next_profiles.push(entry.clone());
+        }
+    }
+    settings["profiles"] = Value::Array(next_profiles);
+    normalize_settings_json(&mut settings);
+    if let Err(e) = write_settings_json(&root, &settings) {
+        return json!({"ok": false, "message": format!("保存排序失败：{e}")});
+    }
+    profile_response(&settings)
 }
 
 fn main() {
@@ -1419,6 +1988,12 @@ fn main() {
             fmaa_test,
             apply_updates,
             save_config_form,
+            profile_switch,
+            profile_create,
+            profile_duplicate,
+            profile_rename,
+            profile_delete,
+            profile_reorder,
             open_url,
             quit_app_now
         ])

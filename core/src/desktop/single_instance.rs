@@ -157,6 +157,28 @@ mod win {
             Ok(true)
         }
 
+        /// 与 `acquire` 相同的存在性互斥锁，但冲突时不尝试唤起窗口、不等待，
+        /// 直接返回 false，供签到队列循环重试。
+        pub fn try_acquire(&mut self) -> Result<bool, std::io::Error> {
+            if self.is_owner {
+                return Ok(true);
+            }
+            let name = wide(&mutex_name(&self.scope));
+            let handle = unsafe { CreateMutexW(std::ptr::null(), 0, name.as_ptr()) };
+            if handle.is_null() {
+                return Err(std::io::Error::last_os_error());
+            }
+            if unsafe { GetLastError() } == WIN_ALREADY {
+                unsafe {
+                    CloseHandle(handle);
+                }
+                return Ok(false);
+            }
+            self.handle = Some(handle);
+            self.is_owner = true;
+            Ok(true)
+        }
+
         pub fn release(&mut self) {
             if let Some(handle) = self.handle.take() {
                 unsafe {
@@ -164,6 +186,12 @@ mod win {
                 }
             }
             self.is_owner = false;
+        }
+    }
+
+    impl Drop for SingleInstance {
+        fn drop(&mut self) {
+            self.release();
         }
     }
 }
@@ -186,8 +214,18 @@ mod win {
             self.is_owner = true;
             Ok(true)
         }
+        pub fn try_acquire(&mut self) -> Result<bool, std::io::Error> {
+            self.is_owner = true;
+            Ok(true)
+        }
         pub fn release(&mut self) {
             self.is_owner = false;
+        }
+    }
+
+    impl Drop for SingleInstance {
+        fn drop(&mut self) {
+            self.release();
         }
     }
 }

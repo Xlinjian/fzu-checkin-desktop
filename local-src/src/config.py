@@ -291,7 +291,7 @@ def harden_config_file(path: str) -> None:
 
 def load_config(path: str = CONFIG_PATH) -> dict:
     if not os.path.exists(path):
-        sys.exit("缺少 config.yaml：请先 `cp config.example.yaml config.yaml` 并填写真实值。")
+        sys.exit("缺少 config.yaml：请先创建 config.yaml 并填写真实值（可在桌面端配置页保存或新建配置）。")
     harden_config_file(path)
     with open(path, "r", encoding="utf-8") as f:
         try:
@@ -301,9 +301,14 @@ def load_config(path: str = CONFIG_PATH) -> dict:
             sys.exit(f"config.yaml 不是合法的 YAML，请按报错的位置修一下缩进/引号：\n{e}")
     if not isinstance(cfg, dict):
         sys.exit(
-            "config.yaml 内容为空或顶层结构不对：顶层应该是 user / checkin / vacation / notify 这些配置段，"
-            "请对照 config.example.yaml 检查缩进。"
+            "config.yaml 内容为空或顶层结构不对：顶层应包含 user / checkin / vacation / notify 等配置段，"
+            "请检查缩进。"
         )
+
+    # 多配置：仅排序第一的配置可以使用 FMAA。非第一配置的 FMAA 设置保留在文件里，
+    # 但由桌面端/CLI 传入此环境变量后，内存中按关闭处理（不会连接 MuMu / 不触发兜底）。
+    if os.environ.get("FZU_FMAA_DISABLED") == "1":
+        cfg["fmaa"] = {"mode": "disabled"}
 
     # token 与 学号密码 二选一即可：有 token 直接用；没有则用学号密码走 SSO 登录
     user = cfg.get("user")

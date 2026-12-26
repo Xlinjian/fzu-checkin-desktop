@@ -15,7 +15,9 @@ use serde_yaml::Value;
 
 use super::config_store::validate_config;
 use super::local_source::{engine_root, verify_local_overrides};
-use super::preferences::{load_settings, save_settings, CheckinRecord, Settings};
+use super::preferences::{
+    load_settings, save_settings, CheckinRecord, ProfileEntry, Settings,
+};
 use crate::schedule::{
     now_cn, parse_schedule_config, plan_slots, resolve_run, DefaultRng, Moment, Slot,
 };
@@ -59,13 +61,16 @@ pub fn login_needs_sms(text: &str) -> bool {
 }
 
 /// 把签到结论写入桌面偏好，供概览页"今日状态"在重启后继续回显。
-pub fn write_last_checkin(root: &Path, status: &str) {
+pub fn write_last_checkin(root: &Path, profile_id: &str, status: &str) {
     if !CHECKIN_STATUSES.contains(&status) {
         return;
     }
     let mut settings = load_settings(root);
+    let Some(profile) = settings.profile_mut(profile_id) else {
+        return;
+    };
     let now = Local::now();
-    settings.last_checkin = Some(CheckinRecord {
+    profile.last_checkin = Some(CheckinRecord {
         date: now.format("%Y-%m-%d").to_string(),
         time: now.format("%H:%M").to_string(),
         status: status.to_string(),
@@ -75,8 +80,8 @@ pub fn write_last_checkin(root: &Path, status: &str) {
 
 /// 当天是否已经签到成功；返回成功记录的时间（HH:MM）。
 /// 用于「签到成功后，当天后续计划时刻不再重复签到」的每日一次保护。
-pub fn succeeded_today(settings: &Settings, today: &str) -> Option<String> {
-    let record = settings.last_checkin.as_ref()?;
+pub fn succeeded_today(profile: &ProfileEntry, today: &str) -> Option<String> {
+    let record = profile.last_checkin.as_ref()?;
     if record.date == today && record.status == "success" {
         Some(record.time.clone())
     } else {
@@ -124,8 +129,8 @@ fn has_login_credentials(root: &Path) -> bool {
     !username.trim().is_empty() && !password.is_empty()
 }
 
-fn config_fmaa_mode(root: &Path) -> String {
-    let Ok(text) = fs::read_to_string(root.join("config.yaml")) else {
+fn config_fmaa_mode(config_path: &Path) -> String {
+    let Ok(text) = fs::read_to_string(config_path) else {
         return "disabled".into();
     };
     let Ok(cfg) = serde_yaml::from_str::<Value>(&text) else {
@@ -268,24 +273,67 @@ fn run_process_with_output(
     }
 }
 
-/// 系统计划任务入口：通常无窗口执行一次后退出；需要短信验证时启动桌面端弹出验证窗口。
-/// 对应 `run_checkin_once(root, force=...)`。
-pub fn run_checkin_once(root: &Path, force: bool) -> i32 {
-    let root = root.to_path_buf();
-    let scope = format!(
+/// 所有配置、所有入口（计划任务 / --silent / 桌面端立即签到 / 预演）共用的项目级签到锁。
+/// 用同一个互斥量保证同一项目同一时间只运行一个签到引擎，避免多个配置争用局域网、
+/// ADB / MuMu 或同时写文件；不同配置的每日一次状态仍各自独立。
+pub fn checkin_lock_scope(root: &Path) -> String {
+    format!(
         "{}|checkin",
         root.canonicalize()
-            .unwrap_or_else(|_| root.clone())
+            .unwrap_or_else(|_| root.to_path_buf())
             .to_string_lossy()
-    );
-    let mut lock = super::single_instance::SingleInstance::new(Some(&scope));
-    match lock.acquire() {
-        Ok(true) => {}
-        Ok(false) => return 0,
-        Err(_) => return 1,
+    )
+}
+
+const CHECKIN_LOCK_WAIT_SECONDS: u64 = 900;
+
+/// 获取项目级签到锁：若另一签到任务正在运行，则每 600ms 重试，最多等待 15 分钟。
+pub fn acquire_checkin_lock(
+    root: &Path,
+    log: &dyn Fn(&str),
+) -> Option<super::single_instance::SingleInstance> {
+    let scope = checkin_lock_scope(root);
+    let deadline = Instant::now() + Duration::from_secs(CHECKIN_LOCK_WAIT_SECONDS);
+    let mut waited = false;
+    loop {
+        let mut lock = super::single_instance::SingleInstance::new(Some(&scope));
+        match lock.try_acquire() {
+            Ok(true) => return Some(lock),
+            Ok(false) => {
+                if !waited {
+                    log(&format!(
+                        "[等待] 另一个签到任务正在运行，等待其完成后再继续（最多 {} 秒）…\n",
+                        CHECKIN_LOCK_WAIT_SECONDS
+                    ));
+                    waited = true;
+                }
+                if Instant::now() >= deadline {
+                    log(&format!(
+                        "[跳过] 等待其他签到任务超过 {} 秒，本次不执行。\n",
+                        CHECKIN_LOCK_WAIT_SECONDS
+                    ));
+                    return None;
+                }
+                std::thread::sleep(Duration::from_millis(600));
+            }
+            Err(err) => {
+                log(&format!("无法获取签到任务锁：{err}\n"));
+                return None;
+            }
+        }
+    }
+}
+
+/// 系统计划任务入口：通常无窗口执行一次后退出；需要短信验证时启动桌面端弹出验证窗口。
+/// 对应 `run_checkin_once(root, force=...)`。
+pub fn run_checkin_once(root: &Path, force: bool, profile_id: &str) -> i32 {
+    let root = root.to_path_buf();
+    if load_settings(&root).profile(profile_id).is_none() {
+        eprintln!("找不到配置：{profile_id}");
+        return 1;
     }
     let log_path: Option<PathBuf> = {
-        let dir = root.join("logs");
+        let dir = super::preferences::profile_logs_dir(&root, profile_id);
         if fs::create_dir_all(&dir).is_ok() {
             Some(dir.join(format!("scheduled-{}.log", Local::now().format("%Y%m%d"))))
         } else {
@@ -299,6 +347,11 @@ pub fn run_checkin_once(root: &Path, force: bool) -> i32 {
             }
         }
     };
+    // 同一项目的所有配置共用一个签到锁：同一时刻只允许一个签到引擎运行，
+    // 第二个任务会排队等待第一个结束，而不是并行争用资源或被直接丢弃。
+    let Some(_checkin_lock) = acquire_checkin_lock(&root, &log) else {
+        return 0;
+    };
     log(&format!(
         "\n=== 系统计划任务检查 {} ===\n",
         Local::now().format("%Y-%m-%d %H:%M:%S")
@@ -307,7 +360,12 @@ pub fn run_checkin_once(root: &Path, force: bool) -> i32 {
     // 不再启动签到引擎、不登录查询、不推送，也不会出现任何签到窗口。
     // 仅当今天还没有成功记录（首次失败、昨夜成功已过期等）时才继续执行，保证首次失败仍可重试。
     let today = Local::now().format("%Y-%m-%d").to_string();
-    if let Some(time) = succeeded_today(&load_settings(&root), &today) {
+    let settings_now = load_settings(&root);
+    let Some(profile_state) = settings_now.profile(profile_id) else {
+        log(&format!("找不到配置：{profile_id}\n"));
+        return 1;
+    };
+    if let Some(time) = succeeded_today(profile_state, &today) {
         log(&format!(
             "[跳过] 今日已于 {time} 签到成功，后续计划时刻不再重复签到。\n"
         ));
@@ -317,7 +375,7 @@ pub fn run_checkin_once(root: &Path, force: bool) -> i32 {
         log(&format!("本地覆盖层检查失败：{e}\n"));
         return 1;
     }
-    let config_path = root.join("config.yaml");
+    let config_path = super::preferences::profile_config_path(&root, profile_id);
     // 执行本地覆盖层入口 local-src/main.py，缺失模块回退到嵌套上游项目，
     // 使用本机 Python（找不到解释器或缺依赖时由引擎返回带安装方式的提示）。
     let mut command = match super::engine::engine_command(&root, &config_path) {
@@ -327,6 +385,15 @@ pub fn run_checkin_once(root: &Path, force: bool) -> i32 {
             return 1;
         }
     };
+    command.env(
+        "FZU_DATA_DIR",
+        super::preferences::profile_data_dir(&root, profile_id),
+    );
+    let allow_fmaa = settings_now.is_first_profile(profile_id);
+    if !allow_fmaa {
+        // 非排序第一的配置：FMAA 设置保留在 config.yaml 里，但执行时强制忽略。
+        command.env("FZU_FMAA_DISABLED", "1");
+    }
     command.env("CHECKIN_AUTO", "1");
     if force {
         command.env("CHECKIN_FORCE", "1");
@@ -344,7 +411,14 @@ pub fn run_checkin_once(root: &Path, force: bool) -> i32 {
     // （兜底模式的 2 分钟等待、超时/取消后转 FMAA 由 GUI 侧统一执行）。
     // 失败时兜底且跳过验证模式已由 Python 引擎直接改用 FMAA，不启动验证窗口。
     let sms_detected = login_needs_sms(&final_output);
-    let mode = config_fmaa_mode(&root);
+    let mode = if allow_fmaa {
+        config_fmaa_mode(&config_path)
+    } else {
+        if config_fmaa_mode(&config_path) != "disabled" {
+            log("[FMAA] 仅排序第一的配置可以使用 FMAA，本配置的 FMAA 设置已保留但本次不生效。\n");
+        }
+        "disabled".to_string()
+    };
     if sms_detected && mode == "fallback_skip_sms" {
         log("[FMAA] 失败时兜底且跳过验证模式：不打开验证窗口。\n");
     }
@@ -354,7 +428,7 @@ pub fn run_checkin_once(root: &Path, force: bool) -> i32 {
         status = Some("failed".to_string());
     }
     if let Some(status) = &status {
-        write_last_checkin(&root, status);
+        write_last_checkin(&root, profile_id, status);
     }
     let launched_prompt = if needs_sms {
         let log_path_clone = log_path.clone();
@@ -371,7 +445,10 @@ pub fn run_checkin_once(root: &Path, force: bool) -> i32 {
     if !needs_sms
         && !launched_prompt
         && status.as_deref() == Some("success")
-        && load_settings(&root).shutdown_after_checkin
+        && load_settings(&root)
+            .profile(profile_id)
+            .map(|p| p.shutdown_after_checkin)
+            .unwrap_or(false)
     {
         // 先弹出可取消的倒计时提示，只有倒计时结束或用户点击「立即关机」才真正执行关机；
         // 取消 / 关闭窗口 / 提示窗口无法创建时都不会关机。
@@ -486,11 +563,13 @@ pub fn maybe_auto_run(
 }
 
 /// 记录当天已执行档位并写回偏好，重启后不会重复签到同一档。
-pub fn mark_auto_done(root: &Path, settings: &mut Settings, key: &str) {
+pub fn mark_auto_done(root: &Path, settings: &mut Settings, profile_id: &str, key: &str) {
     let today = key.split('|').next().unwrap_or("");
     let today_prefix = format!("{today}|");
     let mut done: Vec<String> = settings
-        .auto_done
+        .profile(profile_id)
+        .map(|p| p.auto_done.clone())
+        .unwrap_or_default()
         .iter()
         .filter(|item| item.starts_with(&today_prefix))
         .cloned()
@@ -499,25 +578,22 @@ pub fn mark_auto_done(root: &Path, settings: &mut Settings, key: &str) {
         done.push(key.to_string());
     }
     done.sort();
-    settings.auto_done = done;
+    if let Some(profile) = settings.profile_mut(profile_id) {
+        profile.auto_done = done;
+    }
     let _ = save_settings(root, settings);
 }
 
-/// 无界面常驻调度（原托盘/静默模式的等效替代）。
+/// 无界面常驻调度（原托盘/静默模式的等效替代）；逐个检查全部配置档案。
 pub fn watch_loop(root: &Path) -> i32 {
-    let mut settings = load_settings(root);
+    let settings = load_settings(root);
     let argv: Vec<String> = std::env::args().collect();
     if autostart_should_exit(&argv, &settings, None) {
         return 0;
     }
-    let mut slots_cache: Option<Vec<Slot>> = None;
-    let mut slots_day = String::new();
-    let mut auto_done: HashSet<String> = settings
-        .auto_done
-        .iter()
-        .filter(|k| k.starts_with(&format!("{}|", Local::now().format("%Y-%m-%d"))))
-        .cloned()
-        .collect();
+    // 每个配置独立缓存当天随机化后的签到时刻，避免每分钟重算导致目标漂移。
+    let mut caches: std::collections::HashMap<String, (Option<Vec<Slot>>, String)> =
+        std::collections::HashMap::new();
     println!(
         "[watch] 已启动无界面调度（每分钟检查一次），按 Ctrl+C 退出。项目目录：{}",
         root.display()
@@ -527,30 +603,41 @@ pub fn watch_loop(root: &Path) -> i32 {
             std::thread::sleep(Duration::from_secs(60));
             continue;
         }
-        let config_path = root.join("config.yaml");
-        if let Ok((cfg, _text)) = super::config_store::read_config(&config_path) {
+        let settings = load_settings(root);
+        let today_prefix = format!("{}|", Local::now().format("%Y-%m-%d"));
+        for profile in settings.profiles.clone() {
+            let auto_done: HashSet<String> = profile
+                .auto_done
+                .iter()
+                .filter(|k| k.starts_with(&today_prefix))
+                .cloned()
+                .collect();
+            let config_path = super::preferences::profile_config_path(root, &profile.id);
+            let Ok((cfg, _text)) = super::config_store::read_config(&config_path) else {
+                continue;
+            };
+            let entry = caches
+                .entry(profile.id.clone())
+                .or_insert_with(|| (None, String::new()));
             let now = now_cn();
             if let Some(run) = maybe_auto_run(
                 &cfg,
                 &settings,
                 now,
-                &mut slots_cache,
-                &mut slots_day,
+                &mut entry.0,
+                &mut entry.1,
                 &auto_done,
             ) {
                 println!(
-                    "\n=== 自动签到 {}（计划 {}）===",
+                    "\n=== 自动签到 {}（配置 {} · 计划 {}）===",
                     now.format("%Y-%m-%d %H:%M:%S"),
+                    profile.name,
                     run.target.format("%H:%M")
                 );
-                let code = run_checkin_once(root, true);
+                let code = run_checkin_once(root, true, &profile.id);
                 if code == 0 || code == 2 {
-                    // run_checkin_once 成功后已把今日 last_checkin 写入磁盘；
-                    // 这里必须重新读取，不能用循环开头加载的旧内存副本覆盖刚写入的成功记录。
                     let mut latest = load_settings(root);
-                    mark_auto_done(root, &mut latest, &run.key);
-                    settings = latest;
-                    auto_done.insert(run.key.clone());
+                    mark_auto_done(root, &mut latest, &profile.id, &run.key);
                 }
             }
         }
@@ -559,7 +646,7 @@ pub fn watch_loop(root: &Path) -> i32 {
 }
 
 /// 供 CLI 展示的今日状态辅助：当前时间、日期与最近签到结果。
-pub fn overview_lines(root: &Path) -> Vec<String> {
+pub fn overview_lines(root: &Path, profile_id: &str) -> Vec<String> {
     let now = now_cn();
     let weekday = crate::schedule::weekday_cn(now);
     let mut lines = vec![
@@ -567,7 +654,7 @@ pub fn overview_lines(root: &Path) -> Vec<String> {
         format!("日期：{} · {}", now.format("%Y 年 %m 月 %d 日"), weekday),
     ];
     let settings = load_settings(root);
-    if let Some(record) = settings.last_checkin {
+    if let Some(record) = settings.profile(profile_id).and_then(|p| p.last_checkin.clone()) {
         let today = now.format("%Y-%m-%d").to_string();
         if record.date == today {
             lines.push(format!(
@@ -616,33 +703,33 @@ mod tests {
 
     #[test]
     fn skips_later_slots_only_after_today_success() {
-        let mut settings = Settings::default();
-        settings.last_checkin = Some(CheckinRecord {
+        let mut profile = ProfileEntry::default();
+        profile.last_checkin = Some(CheckinRecord {
             date: "2026-12-23".into(),
             time: "21:35".into(),
             status: "success".into(),
         });
         assert_eq!(
-            succeeded_today(&settings, "2026-12-23"),
+            succeeded_today(&profile, "2026-12-23"),
             Some("21:35".to_string())
         );
         // 昨天/前天的成功不影响今天，今天仍需签到。
-        assert_eq!(succeeded_today(&settings, "2026-12-24"), None);
+        assert_eq!(succeeded_today(&profile, "2026-12-24"), None);
         // 今天失败或假期免签不视为已签到成功，后续计划时刻仍会重试。
-        settings.last_checkin = Some(CheckinRecord {
+        profile.last_checkin = Some(CheckinRecord {
             date: "2026-12-23".into(),
             time: "21:35".into(),
             status: "failed".into(),
         });
-        assert_eq!(succeeded_today(&settings, "2026-12-23"), None);
-        settings.last_checkin = Some(CheckinRecord {
+        assert_eq!(succeeded_today(&profile, "2026-12-23"), None);
+        profile.last_checkin = Some(CheckinRecord {
             date: "2026-12-23".into(),
             time: "21:35".into(),
             status: "vacation".into(),
         });
-        assert_eq!(succeeded_today(&settings, "2026-12-23"), None);
-        settings.last_checkin = None;
-        assert_eq!(succeeded_today(&settings, "2026-12-23"), None);
+        assert_eq!(succeeded_today(&profile, "2026-12-23"), None);
+        profile.last_checkin = None;
+        assert_eq!(succeeded_today(&profile, "2026-12-23"), None);
     }
 
     #[test]
@@ -683,6 +770,9 @@ mod tests {
             "fmaa:\n  mode: fallback_skip_sms\n",
         )
         .unwrap();
-        assert_eq!(config_fmaa_mode(dir.path()), "fallback_skip_sms");
+        assert_eq!(
+            config_fmaa_mode(&dir.path().join("config.yaml")),
+            "fallback_skip_sms"
+        );
     }
 }

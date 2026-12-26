@@ -18,7 +18,7 @@ fzu-checkin —— 福大晚点名 Rust 重构版
 用法：
   fzu-checkin                           执行本地覆盖层入口 local-src/main.py（嵌套上游模块作为回退）
   fzu-checkin --engine-main [CONFIG]    执行本地覆盖层入口的 Python 签到引擎（可指定 config.yaml）
-  fzu-checkin --checkin-once [--force]  计划任务入口：执行一次后退出
+  fzu-checkin --checkin-once [--force]  计划任务入口：执行一次后退出（自动使用 --profile 指定的配置）
   fzu-checkin --summary                 概览（原「概览」页）
   fzu-checkin --validate-config         校验配置并输出脱敏摘要
   fzu-checkin --sync-local              检查 local-src 嵌套覆盖层是否完整（不修改上游项目）
@@ -38,11 +38,17 @@ fzu-checkin —— 福大晚点名 Rust 重构版
   fzu-checkin --version                 显示版本
   fzu-checkin --help                    显示帮助
 
+选项：
+  --profile <id>       指定配置档案（默认 default；可放在任意位置，
+                       也可写成 --profile=<id>；省略时使用默认配置）
+                       适用于签到、概览、校验、计划任务、FMAA 测试等命令。
+                       Windows 计划任务由桌面端自动在动作中带上此参数。
+
 退出码与上游/桌面端保持一致：0 成功或静默跳过，非 0 失败。";
 
 struct Args {
     flags: Vec<String>,
-    values: Vec<String>,
+    values: Vec<Option<String>>,
 }
 
 impl Args {
@@ -51,7 +57,8 @@ impl Args {
         for item in iter {
             args.push(item);
         }
-        // 支持 `--engine-main CONFIG` 与 `--engine-main=CONFIG` 两种写法。
+        // 支持 `--flag VALUE` 与 `--flag=VALUE` 两种写法。
+        // 需要取值的长选项：--profile（配置 id）与 --engine-main（可选配置路径）。
         let mut flags = Vec::new();
         let mut values = Vec::new();
         let mut i = 0;
@@ -60,21 +67,22 @@ impl Args {
             if let Some((flag, value)) = item.split_once('=') {
                 if flag.starts_with("--") {
                     flags.push(flag.to_string());
-                    values.push(value.to_string());
+                    values.push(Some(value.to_string()));
                     i += 1;
                     continue;
                 }
             }
             if item.starts_with("--") {
                 flags.push(item.clone());
-                // `--engine-main` 后紧跟的非 -- 参数作为其值；其它 flag 不消费位置参数。
-                if item == "--engine-main" && i + 1 < args.len() && !args[i + 1].starts_with("--") {
-                    values.push(args[i + 1].clone());
+                if (item == "--engine-main" || item == "--profile")
+                    && i + 1 < args.len()
+                    && !args[i + 1].starts_with("--")
+                {
+                    values.push(Some(args[i + 1].clone()));
                     i += 2;
                     continue;
                 }
-            } else {
-                values.push(item.clone());
+                values.push(None);
             }
             i += 1;
         }
@@ -85,7 +93,7 @@ impl Args {
     }
     fn flag_value(&self, flag: &str) -> Option<String> {
         let idx = self.flags.iter().position(|f| f == flag)?;
-        self.values.get(idx).cloned()
+        self.values.get(idx).cloned().flatten()
     }
 }
 
@@ -111,44 +119,105 @@ fn run(args: Args) -> i32 {
     }
 
     let root = config_store::project_root();
+    // 每个需要配置的命令都可用 `--profile <id>` 指定配置档案；省略时使用默认配置，
+    // 这样 v2.6.x 创建的旧计划任务（动作中没有 --profile）仍可继续运行。
+    let profile_arg = args
+        .flag_value("--profile")
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty());
+    let profile_id = profile_arg.clone().unwrap_or_else(|| preferences::DEFAULT_PROFILE_ID.to_string());
+    if args.has("--profile") && profile_arg.is_none() {
+        println!("--profile 缺少配置 id");
+        return 1;
+    }
+    let needs_profile = args.has("--engine-main")
+        || args.has("--checkin-once")
+        || args.has("--run-engine")
+        || args.has("--sms-login")
+        || args.has("--summary")
+        || args.has("--validate-config")
+        || args.has("--install-tasks")
+        || args.has("--remove-tasks")
+        || args.has("--fmaa-probe")
+        || args.flags.is_empty();
+    if needs_profile && preferences::load_settings(&root).profile(&profile_id).is_none() {
+        println!("找不到配置：{profile_id}");
+        return 1;
+    }
 
     // 引擎入口：执行目录内嵌套的上游项目 Python 代码（不再是内置 Rust 引擎）。
     if args.has("--engine-main") {
-        let config_path = args
+        let explicit = args
             .flag_value("--engine-main")
             .map(PathBuf::from)
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or_else(|| config_store::default_config_path(Some(&root)));
-        return engine::run_engine(&root, &config_path);
+            .filter(|p| !p.as_os_str().is_empty());
+        let settings = preferences::load_settings(&root);
+        return match explicit {
+            Some(config_path) => {
+                // Tauri 会同时传 --profile 与显式配置路径；外部只传任意 YAML 路径时沿用旧行为（允 FMAA）。
+                let matched = if profile_arg.is_some() {
+                    Some(profile_id.clone())
+                } else {
+                    settings
+                        .profiles
+                        .iter()
+                        .find(|p| preferences::profile_config_path(&root, &p.id) == config_path)
+                        .map(|p| p.id.clone())
+                };
+                match matched {
+                    Some(id) => engine::run_engine_with(
+                        &root,
+                        &config_path,
+                        Some(&preferences::profile_data_dir(&root, &id)),
+                        settings.is_first_profile(&id),
+                    ),
+                    None => engine::run_engine(&root, &config_path),
+                }
+            }
+            None => {
+                let config_path = preferences::profile_config_path(&root, &profile_id);
+                engine::run_engine_with(
+                    &root,
+                    &config_path,
+                    Some(&preferences::profile_data_dir(&root, &profile_id)),
+                    settings.is_first_profile(&profile_id),
+                )
+            }
+        };
     }
     if args.has("--check-token-deps") {
         return app::check_token_deps(&root);
     }
     if args.has("--checkin-once") {
-        return app::run_checkin_once(&root, args.has("--force"));
+        return app::run_checkin_once(&root, args.has("--force"), &profile_id);
     }
     if args.has("--run-engine") {
         // 兼容旧桌面入口：与默认行为一致，执行本地覆盖层入口的 Python 代码。
-        let config_path = config_store::default_config_path(Some(&root));
-        return engine::run_engine(&root, &config_path);
+        let config_path = preferences::profile_config_path(&root, &profile_id);
+        return engine::run_engine_with(
+            &root,
+            &config_path,
+            Some(&preferences::profile_data_dir(&root, &profile_id)),
+            preferences::load_settings(&root).is_first_profile(&profile_id),
+        );
     }
     if args.has("--sms-login") && !args.has("--show") {
-        return sms_login_cli(&root);
+        return sms_login_cli(&root, &profile_id);
     }
     if args.has("--summary") {
-        return print_summary(&root);
+        return print_summary(&root, &profile_id);
     }
     if args.has("--validate-config") {
-        return validate_config_cli(&root);
+        return validate_config_cli(&root, &profile_id);
     }
     if args.has("--sync-local") || args.has("--check-local") {
         return sync_local_cli(&root);
     }
     if args.has("--install-tasks") {
-        return install_tasks_cli(&root);
+        return install_tasks_cli(&root, &profile_id);
     }
     if args.has("--remove-tasks") {
-        return remove_tasks_cli(&root);
+        return remove_tasks_cli(&root, &profile_id);
     }
     if args.has("--check-updates") {
         return check_updates_cli(&root, args.has("--quiet"));
@@ -163,7 +232,7 @@ fn run(args: Args) -> i32 {
         return calendar_cli();
     }
     if args.has("--fmaa-probe") {
-        return fmaa_probe_cli(&root);
+        return fmaa_probe_cli(&root, &profile_id);
     }
     if args.has("--autostart-on") {
         return match autostart::set_enabled(true) {
@@ -186,15 +255,20 @@ fn run(args: Args) -> i32 {
     }
 
     // 执行本地覆盖层入口，按配置和当前北京时间决策后执行一次。
-    let config_path = config_store::default_config_path(Some(&root));
-    engine::run_engine(&root, &config_path)
+    let config_path = preferences::profile_config_path(&root, &profile_id);
+    engine::run_engine_with(
+        &root,
+        &config_path,
+        Some(&preferences::profile_data_dir(&root, &profile_id)),
+        preferences::load_settings(&root).is_first_profile(&profile_id),
+    )
 }
 
-fn print_summary(root: &Path) -> i32 {
-    for line in app::overview_lines(root) {
+fn print_summary(root: &Path, profile_id: &str) -> i32 {
+    for line in app::overview_lines(root, profile_id) {
         println!("{line}");
     }
-    let path = config_store::default_config_path(Some(root));
+    let path = preferences::profile_config_path(root, profile_id);
     match config_store::read_config(&path) {
         Ok((cfg, _)) => {
             println!("\n配置摘要（已脱敏）：");
@@ -210,8 +284,8 @@ fn print_summary(root: &Path) -> i32 {
     0
 }
 
-fn validate_config_cli(root: &Path) -> i32 {
-    let path = config_store::default_config_path(Some(root));
+fn validate_config_cli(root: &Path, profile_id: &str) -> i32 {
+    let path = preferences::profile_config_path(root, profile_id);
     match config_store::read_config(&path) {
         Ok((cfg, _)) => {
             let (errors, warnings) = config_store::validate_config(&cfg);
@@ -252,8 +326,8 @@ fn sync_local_cli(root: &Path) -> i32 {
     }
 }
 
-fn install_tasks_cli(root: &Path) -> i32 {
-    let cfg_path = root.join("config.yaml");
+fn install_tasks_cli(root: &Path, profile_id: &str) -> i32 {
+    let cfg_path = preferences::profile_config_path(root, profile_id);
     let cfg = match load_config(Some(&cfg_path)) {
         Ok(c) => c,
         Err(e) => {
@@ -284,21 +358,23 @@ fn install_tasks_cli(root: &Path) -> i32 {
     } else {
         times
     };
-    match task_scheduler::install_times(root, &times) {
+    match task_scheduler::install_times(root, profile_id, &times) {
         Ok(info) => {
             println!(
-                "已安装 {} 个每日计划任务：{}",
+                "已为配置安装 {} 个每日计划任务：{}",
                 info.get("count").map(String::as_str).unwrap_or("?"),
                 info.get("times").map(String::as_str).unwrap_or("")
             );
             let mut settings = preferences::load_settings(root);
-            settings.scheduled_tasks = times
-                .iter()
-                .filter_map(|t| task_scheduler::as_time(t).ok())
-                .map(task_scheduler::clock)
-                .collect();
-            settings.scheduled_tasks.sort();
-            settings.scheduled_tasks.dedup();
+            if let Some(profile) = settings.profile_mut(profile_id) {
+                profile.scheduled_tasks = times
+                    .iter()
+                    .filter_map(|t| task_scheduler::as_time(t).ok())
+                    .map(task_scheduler::clock)
+                    .collect();
+                profile.scheduled_tasks.sort();
+                profile.scheduled_tasks.dedup();
+            }
             let _ = preferences::save_settings(root, &settings);
             0
         }
@@ -309,8 +385,8 @@ fn install_tasks_cli(root: &Path) -> i32 {
     }
 }
 
-fn remove_tasks_cli(root: &Path) -> i32 {
-    let removed = match task_scheduler::remove(root) {
+fn remove_tasks_cli(root: &Path, profile_id: &str) -> i32 {
+    let removed = match task_scheduler::remove(root, profile_id) {
         Ok(names) => names,
         Err(e) => {
             println!("移除计划任务失败：{e}");
@@ -318,7 +394,9 @@ fn remove_tasks_cli(root: &Path) -> i32 {
         }
     };
     let mut settings = preferences::load_settings(root);
-    settings.scheduled_tasks.clear();
+    if let Some(profile) = settings.profile_mut(profile_id) {
+        profile.scheduled_tasks.clear();
+    }
     let _ = preferences::save_settings(root, &settings);
     if removed.is_empty() {
         println!("没有找到本目录安装的计划任务，已清除本地记录。");
@@ -421,8 +499,13 @@ fn calendar_cli() -> i32 {
     }
 }
 
-fn fmaa_probe_cli(root: &Path) -> i32 {
-    let cfg = match load_config(Some(&root.join("config.yaml"))) {
+fn fmaa_probe_cli(root: &Path, profile_id: &str) -> i32 {
+    let settings = preferences::load_settings(root);
+    if !settings.is_first_profile(profile_id) {
+        println!("仅排序第一的配置可以使用 FMAA。");
+        return 1;
+    }
+    let cfg = match load_config(Some(&preferences::profile_config_path(root, profile_id))) {
         Ok(c) => c,
         Err(e) => {
             println!("连接失败：读取配置失败：{e}");
@@ -454,8 +537,8 @@ fn fmaa_probe_cli(root: &Path) -> i32 {
 }
 
 /// 命令行版「自动获取 Token」：支持短信二次验证，成功后将新 Token 回写配置。
-fn sms_login_cli(root: &Path) -> i32 {
-    let path = root.join("config.yaml");
+fn sms_login_cli(root: &Path, profile_id: &str) -> i32 {
+    let path = preferences::profile_config_path(root, profile_id);
     let cfg = match load_config(Some(&path)) {
         Ok(c) => c,
         Err(e) => {

@@ -882,7 +882,7 @@ dependencies = [
 
 [[package]]
 name = "fzu-checkin-next"
-version = "2.6.7"
+version = "2.7.0"
 dependencies = [
  "chrono",
  "regex",

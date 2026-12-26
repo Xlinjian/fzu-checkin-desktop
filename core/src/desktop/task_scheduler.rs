@@ -8,6 +8,8 @@ use chrono::NaiveTime;
 use regex::Regex;
 use sha2::{Digest, Sha256};
 
+use super::preferences::DEFAULT_PROFILE_ID;
+
 pub const TASK_PREFIX: &str = "FzuAutoCheckin";
 
 /// 把路径规范成与 Python `os.path.realpath(root).lower()` 一致的形态：
@@ -63,8 +65,19 @@ pub fn clock(moment: NaiveTime) -> String {
 
 /// 每个项目、每个计划时刻一个任务，例如 FzuAutoCheckin-ab12cd34-2135。
 pub fn task_name(root: &Path, moment: &str) -> Result<String, String> {
+    task_name_for(root, DEFAULT_PROFILE_ID, moment)
+}
+
+/// 每个项目、每个配置、每个计划时刻各一个任务。默认配置沿用旧命名，新增配置在
+/// 时间前多一段配置 id，避免不同配置在同一时刻互相覆盖。
+pub fn task_name_for(root: &Path, profile_id: &str, moment: &str) -> Result<String, String> {
     let time = as_time(moment)?;
-    Ok(format!("{TASK_PREFIX}-{}-{}", scope(root), time.format("%H%M")))
+    let digest = scope(root);
+    if profile_id == DEFAULT_PROFILE_ID {
+        Ok(format!("{TASK_PREFIX}-{digest}-{}", time.format("%H%M")))
+    } else {
+        Ok(format!("{TASK_PREFIX}-{digest}-{profile_id}-{}", time.format("%H%M")))
+    }
 }
 
 /// 兼容 Python 桌面端的动作字符串（冻结版调 EXE，源码运行调 desktop_app.py）。
@@ -82,13 +95,14 @@ pub fn launch_command_python(root: &Path, frozen: bool, executable: &str, force:
 }
 
 /// Rust 重构版的动作字符串：当前二进制直接处理 `--checkin-once`。
-pub fn launch_command_native(executable: &str, force: bool) -> String {
+/// 必须带 `--profile <id>`，这样每个配置的计划任务只读取自己的配置与状态。
+pub fn launch_command_native(executable: &str, profile_id: &str, force: bool) -> String {
     let suffix = if force {
         " --checkin-once --force"
     } else {
         " --checkin-once"
     };
-    format!("\"{executable}\"{suffix}")
+    format!("\"{executable}\" --profile {profile_id}{suffix}")
 }
 
 fn decode_output(bytes: &[u8]) -> String {
@@ -124,13 +138,18 @@ fn run(args: &[String]) -> (i32, String, String) {
 /// 列出本目录安装过的任务名；schtasks 的 CSV 首列就是任务名，与系统语言无关。
 /// 同时匹配旧版 Rust 构建误算出的带 `\\?\` 前缀 scope，确保历史残留能被清理。
 fn installed_names(root: &Path) -> Vec<String> {
-    query_installed_names(root).unwrap_or_default()
+    query_installed_names(root, DEFAULT_PROFILE_ID).unwrap_or_default()
 }
 
-fn query_installed_names(root: &Path) -> Result<Vec<String>, String> {
+fn query_installed_names(root: &Path, profile_id: &str) -> Result<Vec<String>, String> {
+    let suffix = if profile_id == DEFAULT_PROFILE_ID {
+        String::new()
+    } else {
+        format!("{profile_id}-")
+    };
     let prefixes = {
-        let current = format!("{TASK_PREFIX}-{}-", scope(root));
-        let legacy = format!("{TASK_PREFIX}-{}-", legacy_scope(root));
+        let current = format!("{TASK_PREFIX}-{}-{suffix}", scope(root));
+        let legacy = format!("{TASK_PREFIX}-{}-{suffix}", legacy_scope(root));
         if legacy == current {
             vec![current]
         } else {
@@ -166,7 +185,13 @@ fn query_installed_names(root: &Path) -> Result<Vec<String>, String> {
             .trim()
             .trim_matches('"')
             .trim_start_matches('\\');
-        if prefixes.iter().any(|prefix| first.starts_with(prefix)) && !names.iter().any(|n| n == first) {
+        let matches_profile = prefixes.iter().any(|prefix| {
+            first
+                .strip_prefix(prefix.as_str())
+                .map(|rest| rest.len() == 4 && rest.chars().all(|c| c.is_ascii_digit()))
+                .unwrap_or(false)
+        });
+        if matches_profile && !names.iter().any(|n| n == first) {
             names.push(first.to_string());
         }
     }
@@ -188,14 +213,18 @@ fn _keep_regex() {
 }
 
 /// 按每个计划时刻创建每日强制签到任务；先清理本目录的旧任务。
-pub fn install_times(root: &Path, moments: &[String]) -> Result<BTreeMap<String, String>, String> {
+pub fn install_times(
+    root: &Path,
+    profile_id: &str,
+    moments: &[String],
+) -> Result<BTreeMap<String, String>, String> {
     let exe = std::env::current_exe()
         .ok()
         .map(|p| p.to_string_lossy().to_string())
         .unwrap_or_else(|| "fzu-checkin".into());
     let launch_exe = background_launcher(&exe);
-    let launch = launch_command_native(&launch_exe, true);
-    install_times_with_launch(root, moments, &launch)
+    let launch = launch_command_native(&launch_exe, profile_id, true);
+    install_times_with_launch(root, profile_id, moments, &launch)
 }
 
 /// 计划任务 / 开机自启使用的无窗口启动器：优先同目录下的 GUI 子系统程序
@@ -213,6 +242,7 @@ pub fn background_launcher(executable: &str) -> String {
 
 pub fn install_times_with_launch(
     root: &Path,
+    profile_id: &str,
     moments: &[String],
     launch: &str,
 ) -> Result<BTreeMap<String, String>, String> {
@@ -230,7 +260,7 @@ pub fn install_times_with_launch(
     if clocks.is_empty() {
         return Err("没有可安装的计划时刻".into());
     }
-    if let Err(e) = remove(root) {
+    if let Err(e) = remove(root, profile_id) {
         return Err(e);
     }
     for clock_text in &clocks {
@@ -238,7 +268,7 @@ pub fn install_times_with_launch(
             "schtasks".to_string(),
             "/Create".to_string(),
             "/TN".to_string(),
-            task_name(root, clock_text)?,
+            task_name_for(root, profile_id, clock_text)?,
             "/TR".to_string(),
             launch.to_string(),
             "/SC".to_string(),
@@ -271,11 +301,11 @@ pub fn install_times_with_launch(
 }
 
 /// 删除本目录安装过的全部计划任务，并确认系统里确实已不存在；失败时返回可读原因。
-pub fn remove(root: &Path) -> Result<Vec<String>, String> {
+pub fn remove(root: &Path, profile_id: &str) -> Result<Vec<String>, String> {
     if !cfg!(windows) {
         return Ok(Vec::new());
     }
-    let names = query_installed_names(root)?;
+    let names = query_installed_names(root, profile_id)?;
     if names.is_empty() {
         return Ok(Vec::new());
     }
@@ -300,7 +330,7 @@ pub fn remove(root: &Path) -> Result<Vec<String>, String> {
             }
         }
     }
-    let remaining = query_installed_names(root)?;
+    let remaining = query_installed_names(root, profile_id)?;
     if !remaining.is_empty() {
         let mut message = format!(
             "以下系统计划任务仍未能移除：{}。请以管理员身份运行本程序，或在“任务计划程序”中手动删除后重试。",
@@ -359,7 +389,19 @@ mod tests {
             background_launcher(&cli_text),
             background.to_string_lossy().to_string()
         );
-        let launch = launch_command_native(&background_launcher(&cli_text), true);
-        assert!(launch.ends_with("fzu-checkin-background.exe\" --checkin-once --force"));
+        let launch = launch_command_native(&background_launcher(&cli_text), "default", true);
+        assert!(launch.ends_with(
+            "fzu-checkin-background.exe\" --profile default --checkin-once --force"
+        ));
+    }
+
+    #[test]
+    fn profile_tasks_have_their_own_names() {
+        let root = Path::new(r"C:\project\fzu-checkin");
+        let default_name = task_name_for(root, "default", "21:35").unwrap();
+        let extra_name = task_name_for(root, "p2", "21:35").unwrap();
+        assert_eq!(default_name, "FzuAutoCheckin-a955c32a-2135");
+        assert_eq!(extra_name, "FzuAutoCheckin-a955c32a-p2-2135");
+        assert_ne!(default_name, extra_name);
     }
 }

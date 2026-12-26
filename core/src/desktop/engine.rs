@@ -312,6 +312,8 @@ pub fn engine_command(project_root: &Path, config_path: &Path) -> Result<Command
     command
         .env_remove("FZU_FMAA_PREVIEW")
         .env_remove("FZU_FMAA_DIRECT")
+        .env_remove("FZU_DATA_DIR")
+        .env_remove("FZU_FMAA_DISABLED")
         .env_remove("CHECKIN_FORCE")
         .env_remove("CHECKIN_AUTO");
     #[cfg(windows)]
@@ -329,10 +331,34 @@ pub fn verify_local(project_root: &Path) -> Result<(), String> {
 
 /// 同步执行签到引擎（本地覆盖层入口 + 嵌套上游模块），返回进程退出码。
 pub fn run_engine(project_root: &Path, config_path: &Path) -> i32 {
+    run_engine_with(project_root, config_path, None, true)
+}
+
+/// 按配置运行引擎：`data_dir` 指定该配置的设备数据目录（避免多配置共用登录设备标识）；
+/// `allow_fmaa=false` 时通过环境变量强制禁用 FMAA（配置里的 FMAA 设置保持原样）。
+pub fn run_engine_with(
+    project_root: &Path,
+    config_path: &Path,
+    data_dir: Option<&Path>,
+    allow_fmaa: bool,
+) -> i32 {
+    // 桌面端通过环境变量把「立即签到（CHECKIN_FORCE）」与「FMAA 预演」传进来；
+    // engine_command 会清掉父进程继承的旧标记，这里先记下本次调用方明确传入的标记。
+    let force_requested = std::env::var("CHECKIN_FORCE").map(|v| v.trim() == "1").unwrap_or(false);
+    let preview_requested = std::env::var("FZU_FMAA_PREVIEW").map(|v| v.trim() == "1").unwrap_or(false);
     if let Err(error) = verify_local(project_root) {
         println!("本地覆盖层检查失败：{error}");
         return 1;
     }
+    let lock_log = |text: &str| {
+        use std::io::Write;
+        let mut out = std::io::stdout();
+        let _ = out.write_all(text.as_bytes());
+        let _ = out.flush();
+    };
+    let Some(_checkin_lock) = super::app::acquire_checkin_lock(project_root, &lock_log) else {
+        return 0;
+    };
     let mut command = match engine_command(project_root, config_path) {
         Ok(c) => c,
         Err(error) => {
@@ -340,6 +366,18 @@ pub fn run_engine(project_root: &Path, config_path: &Path) -> i32 {
             return 2;
         }
     };
+    if let Some(dir) = data_dir {
+        command.env("FZU_DATA_DIR", dir);
+    }
+    if !allow_fmaa {
+        command.env("FZU_FMAA_DISABLED", "1");
+    }
+    if force_requested {
+        command.env("CHECKIN_FORCE", "1");
+    }
+    if preview_requested {
+        command.env("FZU_FMAA_PREVIEW", "1");
+    }
     match command.status() {
         Ok(status) => status.code().unwrap_or(1),
         Err(error) => {

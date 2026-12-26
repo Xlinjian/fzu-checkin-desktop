@@ -1,6 +1,6 @@
 [package]
 name = "fzu-checkin-next"
-version = "2.6.7"
+version = "2.7.0"
 description = "福大晚点名 · 路线 B 新界面原型（Tauri 2 + WebView2）"
 authors = ["FZU Checkin Prototype"]
 edition = "2021"

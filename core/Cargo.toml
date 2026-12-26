@@ -1,6 +1,6 @@
 [package]
 name = "fzu-checkin"
-version = "2.6.7"
+version = "2.7.0"
 edition = "2021"
 description = "Rust rewrite of 福大晚点名 (FZU attendance check-in engine + desktop core)"
 license = "MIT"
